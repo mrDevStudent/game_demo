@@ -19,11 +19,99 @@
       },
       "required": ["email", "role"]
     },
-    "QuestSubmission": {
-      "title": "QuestSubmission",
-      "description": "Archived Campus Quest spatial navigation, 20-item Pre-Simulation, and 20-item Post-Simulation questionnaire session record. Supports creation by participants and archival/editing by admins; deletion is forbidden.",
+    "ParticipantAccount": {
+      "title": "ParticipantAccount",
+      "description": "Registered participant account keyed by deterministic SHA-256 hash of normalized full name, enabling returning students to sign in for Post-Simulation a week after completing Pre-Simulation.",
       "type": "object",
       "properties": {
+        "accountKey": {
+          "type": "string",
+          "minLength": 36,
+          "maxLength": 36,
+          "pattern": "^acc_[a-f0-9]{32}$",
+          "description": "Deterministic SHA-256 account key derived from normalized full name."
+        },
+        "participant": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 12,
+          "pattern": "^[A-Z0-9]+$",
+          "description": "Generated 6-character participant code."
+        },
+        "submissionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Linked document ID in questSubmissions."
+        },
+        "demographics": {
+          "type": "object",
+          "description": "Participant demographic profile (Required Name, Age, Gender with Other specification, Course & Section) and consent snapshot."
+        },
+        "character": {
+          "type": "string",
+          "enum": ["female", "male"],
+          "description": "Selected 3D character avatar."
+        },
+        "preScorePercent": {
+          "type": "number",
+          "description": "Computed Pre-Simulation percentage score (0-100)."
+        },
+        "preAnsweredCount": {
+          "type": "number",
+          "description": "Number of Pre-Simulation items completed (20)."
+        },
+        "preDurationMs": {
+          "type": "number",
+          "description": "Pre-Simulation completion duration in milliseconds."
+        },
+        "postCompleted": {
+          "type": "boolean",
+          "description": "Whether Post-Simulation has been completed for this account."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "accountKey",
+        "participant",
+        "submissionId",
+        "demographics",
+        "character",
+        "preScorePercent",
+        "preAnsweredCount",
+        "preDurationMs",
+        "postCompleted",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "QuestSubmission": {
+      "title": "QuestSubmission",
+      "description": "Archived Campus Quest spatial navigation, 20-item Pre-Simulation, and 20-item Post-Simulation questionnaire session record. Created upon Pre-Simulation completion and updated atomically upon Post-Simulation completion; deletion is forbidden.",
+      "type": "object",
+      "properties": {
+        "accountKey": {
+          "type": "string",
+          "minLength": 36,
+          "maxLength": 36,
+          "pattern": "^acc_[a-f0-9]{32}$",
+          "description": "Linked participant account key."
+        },
+        "stageStatus": {
+          "type": "string",
+          "enum": ["pre_completed", "completed"],
+          "description": "Lifecycle stage of this participant's assessment."
+        },
         "participant": {
           "type": "string",
           "minLength": 6,
@@ -33,7 +121,7 @@
         },
         "demographics": {
           "type": "object",
-          "description": "Participant demographic (Name, Age, Gender with Other specification, Course & Section) and consent snapshot."
+          "description": "Participant demographic (Required Name, Age, Gender with Other specification, Course & Section) and consent snapshot."
         },
         "character": {
           "type": "string",
@@ -42,7 +130,7 @@
         },
         "durationMs": {
           "type": "number",
-          "description": "Total 3D simulation completion duration in milliseconds."
+          "description": "Total 3D Post-Simulation completion duration in milliseconds (0 while pre_completed)."
         },
         "preDurationMs": {
           "type": "number",
@@ -50,11 +138,11 @@
         },
         "totalAnswered": {
           "type": "number",
-          "description": "Total Post-Simulation room questionnaires answered (20 on completion)."
+          "description": "Total Post-Simulation room questionnaires answered (0 while pre_completed, 20 on completion)."
         },
         "roomOrder": {
           "type": "array",
-          "description": "Order in which the 4 campus rooms were visited."
+          "description": "Order in which the 4 campus areas were visited in Post-Simulation."
         },
         "preAnswers": {
           "type": "array",
@@ -62,7 +150,7 @@
         },
         "answers": {
           "type": "array",
-          "description": "List of 20 recorded Post-Simulation room questionnaire responses (A/B/C/D)."
+          "description": "List of 20 recorded Post-Simulation area questionnaire responses (A/B/C/D)."
         },
         "moveTimeMs": {
           "type": "number",
@@ -126,9 +214,13 @@
       "schema": { "$ref": "#/entities/AdminUser" },
       "description": "Administrator allowlist documents keyed by Firebase Auth UID."
     },
+    "/participantAccounts/{accountKey}": {
+      "schema": { "$ref": "#/entities/ParticipantAccount" },
+      "description": "Registered participant accounts keyed by normalized name SHA-256 hash for Post-Simulation sign-in."
+    },
     "/questSubmissions/{submissionId}": {
       "schema": { "$ref": "#/entities/QuestSubmission" },
-      "description": "Persistent archive of completed Campus Quest participant sessions."
+      "description": "Persistent archive of Pre-Simulation and Post-Simulation participant sessions."
     }
   }
 }

@@ -1,6 +1,10 @@
 import React, { useState } from 'react';
 import { CheckCircle2, CloudUpload, Lock, RefreshCw, RotateCcw } from 'lucide-react';
-import { CAMPUS_ROOMS } from '../data/questionnaires';
+import {
+  calculatePostScorePercent,
+  calculatePreScorePercent,
+  CAMPUS_ROOMS,
+} from '../data/questionnaires';
 import { formatGenderDisplay, QuestResult } from '../types';
 
 interface CompletionSummaryProps {
@@ -26,6 +30,13 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
   onRestart,
 }) => {
   const [responseTab, setResponseTab] = useState<'pre' | 'post'>('post');
+  const preScorePercent =
+    result.preScorePercentOverride ?? calculatePreScorePercent(result.preAnswers);
+  const preAnsweredCount =
+    result.preAnswers.length > 0
+      ? result.preAnswers.length
+      : (result.preAnsweredCountOverride ?? 20);
+  const postScorePercent = calculatePostScorePercent(result.answers);
 
   return (
     <div className="fixed inset-0 z-20 flex items-center justify-center p-3 sm:p-4 pointer-events-none">
@@ -79,11 +90,23 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
           </div>
         </div>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 mb-5">
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-            <span className="block text-[11px] text-slate-500">Pre / Post Items</span>
-            <span className="font-mono-tabular text-base font-bold text-slate-900">
-              {result.preAnswers.length}/20 · {result.totalAnswered}/20
+        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mb-5">
+          <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3">
+            <span className="block text-[11px] font-medium text-blue-800">Pre-Sim Score</span>
+            <span className="font-mono-tabular text-lg font-bold text-blue-900">
+              {preScorePercent}%
+            </span>
+            <span className="block text-[10px] text-blue-700 mt-0.5">
+              {preAnsweredCount}/20 items
+            </span>
+          </div>
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3">
+            <span className="block text-[11px] font-medium text-emerald-800">Post-Sim Score</span>
+            <span className="font-mono-tabular text-lg font-bold text-emerald-900">
+              {postScorePercent}%
+            </span>
+            <span className="block text-[10px] text-emerald-700 mt-0.5">
+              {result.totalAnswered}/20 items
             </span>
           </div>
           <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
@@ -104,7 +127,7 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
           <div className="flex justify-between">
             <span>Participant</span>
             <span className="font-semibold text-slate-900">
-              {result.demographics.name ?? 'Anonymous'}
+              {result.demographics.name || 'Unnamed'}
             </span>
           </div>
           <div className="flex justify-between">
@@ -120,7 +143,7 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
             </span>
           </div>
           <div className="flex justify-between">
-            <span>Room Order</span>
+            <span>Area Order</span>
             <span className="font-semibold text-slate-900">
               {result.roomOrder
                 .map((id) => CAMPUS_ROOMS.find((r) => r.id === id)?.name ?? id)
@@ -144,7 +167,7 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Pre ({result.preAnswers.length})
+                Pre ({preAnsweredCount})
               </button>
               <button
                 type="button"
@@ -162,19 +185,26 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
 
           <div className="max-h-44 overflow-y-auto space-y-1.5 text-xs">
             {responseTab === 'pre'
-              ? result.preAnswers.map((ans) => (
-                  <div
-                    key={ans.questionId}
-                    className="flex items-center justify-between gap-3 py-1 border-b border-slate-200/70 last:border-b-0"
-                  >
-                    <span className="text-slate-700 truncate">
-                      Q{ans.itemNumber} · {ans.areaTitle}
-                    </span>
-                    <span className="font-mono-tabular font-bold text-blue-700 shrink-0">
-                      Option {ans.selectedOption}
-                    </span>
-                  </div>
-                ))
+              ? result.preAnswers.length > 0
+                ? result.preAnswers.map((ans) => (
+                    <div
+                      key={ans.questionId}
+                      className="flex items-center justify-between gap-3 py-1 border-b border-slate-200/70 last:border-b-0"
+                    >
+                      <span className="text-slate-700 truncate">
+                        Q{ans.itemNumber} · {ans.areaTitle}
+                      </span>
+                      <span className="font-mono-tabular font-bold text-blue-700 shrink-0">
+                        Option {ans.selectedOption}
+                      </span>
+                    </div>
+                  ))
+                : (
+                  <p className="py-2 text-slate-600 leading-relaxed">
+                    Pre-Simulation ({preAnsweredCount} items) was archived in an earlier session. Recorded Pre-Sim Score:{' '}
+                    <span className="font-mono-tabular font-bold text-blue-700">{preScorePercent}%</span>.
+                  </p>
+                )
               : result.answers.map((ans) => (
                   <div
                     key={ans.questionId}

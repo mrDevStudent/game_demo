@@ -1,4 +1,8 @@
-import { CAMPUS_ROOMS } from '../data/questionnaires';
+import {
+  calculatePostScorePercent,
+  calculatePreScorePercent,
+  CAMPUS_ROOMS,
+} from '../data/questionnaires';
 import { formatGenderDisplay, QuestArchiveRecord } from '../types';
 
 function escapeXml(str: string): string {
@@ -25,6 +29,9 @@ function formatDuration(ms: number): string {
 export function buildQuestReportSvg(record: QuestArchiveRecord): string {
   const preList = record.preAnswers.slice(0, 20);
   const postList = record.answers.slice(0, 20);
+  const isPreOnly = record.stageStatus === 'pre_completed';
+  const preScore = calculatePreScorePercent(record.preAnswers);
+  const postScore = calculatePostScorePercent(record.answers);
   const width = 1120;
   const hasPre = preList.length > 0;
   const height = hasPre ? 1940 : 1360;
@@ -107,11 +114,13 @@ export function buildQuestReportSvg(record: QuestArchiveRecord): string {
     .join('\n');
 
   const postSectionY = hasPre ? 1322 : 742;
-  const answerRows = postList
-    .map((ans, idx) => {
-      const y = postSectionY + 44 + idx * 25.5;
-      const bg = idx % 2 === 0 ? '#f8fafc' : '#ffffff';
-      return `
+  const answerRows =
+    postList.length > 0
+      ? postList
+          .map((ans, idx) => {
+            const y = postSectionY + 44 + idx * 25.5;
+            const bg = idx % 2 === 0 ? '#f8fafc' : '#ffffff';
+            return `
         <rect x="44" y="${y - 17}" width="1032" height="25" fill="${bg}"/>
         <text x="58" y="${y}" font-size="11" font-weight="600" fill="#64748b">${idx + 1}</text>
         <text x="96" y="${y}" font-size="11" font-weight="600" fill="#0f172a">${escapeXml(truncateText(ans.roomName, 18))}</text>
@@ -121,8 +130,9 @@ export function buildQuestReportSvg(record: QuestArchiveRecord): string {
         <text x="448" y="${y}" font-size="11" fill="#1e293b">${escapeXml(truncateText(ans.selectedText, 68))}</text>
         <text x="1062" y="${y}" text-anchor="end" font-size="11" font-family="ui-monospace, monospace" fill="#475569">${(ans.responseTimeMs / 1000).toFixed(2)}s</text>
       `;
-    })
-    .join('\n');
+          })
+          .join('\n')
+      : `<text x="58" y="${postSectionY + 52}" font-size="12" fill="#64748b">Post-Simulation has not been completed yet by this participant.</text>`;
 
   const notesBlock = record.adminNotes.trim()
     ? escapeXml(truncateText(record.adminNotes.trim(), 170))
@@ -158,9 +168,10 @@ export function buildQuestReportSvg(record: QuestArchiveRecord): string {
   <text x="64" y="228" font-size="11.5" fill="#475569">Submitted: ${escapeXml(createdDate)}${record.editedBy ? ` · Edited by ${escapeXml(record.editedBy)}` : ''}</text>
 
   <rect x="572" y="136" width="116" height="116" rx="12" fill="#f8fafc" stroke="#e2e8f0"/>
-  <text x="630" y="166" text-anchor="middle" font-size="11" font-weight="600" fill="#64748b">PRE / POST</text>
-  <text x="630" y="206" text-anchor="middle" font-size="20" font-weight="700" fill="#0f172a">${record.preAnswers.length}/${record.totalAnswered}</text>
-  <text x="630" y="232" text-anchor="middle" font-size="11" fill="#059669">Completed</text>
+  <text x="630" y="164" text-anchor="middle" font-size="11" font-weight="600" fill="#64748b">PRE / POST</text>
+  <text x="630" y="198" text-anchor="middle" font-size="17" font-weight="700" fill="#0f172a">${preScore}% / ${isPreOnly ? '—' : `${postScore}%`}</text>
+  <text x="630" y="220" text-anchor="middle" font-size="10.5" font-weight="600" fill="#059669">${record.preAnswers.length}/20 · ${record.totalAnswered}/20</text>
+  <text x="630" y="237" text-anchor="middle" font-size="10" fill="#64748b">Scores</text>
 
   <rect x="702" y="136" width="116" height="116" rx="12" fill="#f8fafc" stroke="#e2e8f0"/>
   <text x="760" y="166" text-anchor="middle" font-size="11" font-weight="600" fill="#64748b">PRE-SIM</text>
@@ -169,7 +180,7 @@ export function buildQuestReportSvg(record: QuestArchiveRecord): string {
 
   <rect x="832" y="136" width="116" height="116" rx="12" fill="#f8fafc" stroke="#e2e8f0"/>
   <text x="890" y="166" text-anchor="middle" font-size="11" font-weight="600" fill="#64748b">POST-SIM</text>
-  <text x="890" y="206" text-anchor="middle" font-size="24" font-weight="700" fill="#0f172a">${formatDuration(record.durationMs)}</text>
+  <text x="890" y="206" text-anchor="middle" font-size="${isPreOnly ? '18' : '24'}" font-weight="700" fill="#0f172a">${isPreOnly ? 'Pending' : formatDuration(record.durationMs)}</text>
   <text x="890" y="232" text-anchor="middle" font-size="11" fill="#64748b">Stage 2</text>
 
   <rect x="962" y="136" width="114" height="116" rx="12" fill="#f8fafc" stroke="#e2e8f0"/>
@@ -189,8 +200,8 @@ export function buildQuestReportSvg(record: QuestArchiveRecord): string {
   ${startPt ? `<circle cx="${toSvgX(startPt.x).toFixed(1)}" cy="${toSvgY(startPt.z).toFixed(1)}" r="5.5" fill="#10b981" stroke="#ffffff" stroke-width="1.5"/>` : ''}
   ${endPt ? `<circle cx="${toSvgX(endPt.x).toFixed(1)}" cy="${toSvgY(endPt.z).toFixed(1)}" r="5.5" fill="#e11d48" stroke="#ffffff" stroke-width="1.5"/>` : ''}
 
-  <!-- Room Order & Notes Right Column -->
-  <text x="476" y="286" font-size="13" font-weight="700" fill="#0f172a">ROOM SEQUENCE &amp; RESPONSE SUMMARY</text>
+  <!-- Area Order & Notes Right Column -->
+  <text x="476" y="286" font-size="13" font-weight="700" fill="#0f172a">AREA SEQUENCE &amp; RESPONSE SUMMARY</text>
   <rect x="476" y="300" width="600" height="270" rx="12" fill="#f8fafc" stroke="#e2e8f0"/>
   ${roomMeta
     .map((r, i) => {
@@ -230,7 +241,7 @@ export function buildQuestReportSvg(record: QuestArchiveRecord): string {
   <text x="44" y="${postSectionY}" font-size="13" font-weight="700" fill="#0f172a">PART III · POST-SIMULATION RESPONSES (${postList.length} ITEMS)</text>
   <rect x="44" y="${postSectionY + 10}" width="1032" height="24" rx="6" fill="#1e293b"/>
   <text x="58" y="${postSectionY + 26}" font-size="10.5" font-weight="700" fill="#f8fafc">#</text>
-  <text x="96" y="${postSectionY + 26}" font-size="10.5" font-weight="700" fill="#f8fafc">ROOM</text>
+  <text x="96" y="${postSectionY + 26}" font-size="10.5" font-weight="700" fill="#f8fafc">AREA</text>
   <text x="235" y="${postSectionY + 26}" font-size="10.5" font-weight="700" fill="#f8fafc">CLIENT NPC</text>
   <text x="408" y="${postSectionY + 26}" font-size="10.5" font-weight="700" fill="#f8fafc">OPT</text>
   <text x="448" y="${postSectionY + 26}" font-size="10.5" font-weight="700" fill="#f8fafc">SELECTED RESPONSE</text>
@@ -256,14 +267,17 @@ export function buildArchiveCohortSvg(records: QuestArchiveRecord[]): string {
         formatGenderDisplay(r.demographics.gender, r.demographics.genderOther),
         14
       );
+      const preScore = calculatePreScorePercent(r.preAnswers);
+      const postScore = calculatePostScorePercent(r.answers);
+      const isPreOnly = r.stageStatus === 'pre_completed';
       return `
         <rect x="32" y="${y - 20}" width="976" height="30" fill="${bg}"/>
         <text x="48" y="${y}" font-size="12" font-weight="700" fill="#1d4ed8">${escapeXml(r.participant)}</text>
         <text x="150" y="${y}" font-size="12" fill="#0f172a">${escapeXml(truncateText(r.demographics.name || 'Anonymous', 20))}</text>
         <text x="340" y="${y}" font-size="12" fill="#334155">${escapeXml(truncateText(r.demographics.section, 16))}</text>
         <text x="490" y="${y}" font-size="12" fill="#334155">${r.demographics.age} / ${escapeXml(genderText)}</text>
-        <text x="615" y="${y}" font-size="12" font-weight="600" fill="#0f172a">${formatDuration(r.durationMs)}</text>
-        <text x="705" y="${y}" font-size="12" fill="#334155">${r.preAnswers.length}/${r.totalAnswered}</text>
+        <text x="615" y="${y}" font-size="12" font-weight="600" fill="#0f172a">${isPreOnly ? formatDuration(r.preDurationMs) : formatDuration(r.durationMs)}</text>
+        <text x="695" y="${y}" font-size="12" font-weight="600" fill="#0f172a">${preScore}% / ${isPreOnly ? '—' : `${postScore}%`}</text>
         <text x="790" y="${y}" font-size="11.5" font-weight="700" fill="${statusColor}">${r.archiveStatus.toUpperCase()}</text>
         <text x="992" y="${y}" text-anchor="end" font-size="11" fill="#64748b">${new Date(r.createdAtMs).toLocaleDateString()}</text>
       `;
@@ -285,7 +299,7 @@ export function buildArchiveCohortSvg(records: QuestArchiveRecord[]): string {
   <text x="340" y="121" font-size="10.5" font-weight="700" fill="#f8fafc">COURSE &amp; SECTION</text>
   <text x="490" y="121" font-size="10.5" font-weight="700" fill="#f8fafc">AGE / GENDER</text>
   <text x="615" y="121" font-size="10.5" font-weight="700" fill="#f8fafc">TIME</text>
-  <text x="705" y="121" font-size="10.5" font-weight="700" fill="#f8fafc">ITEMS</text>
+  <text x="695" y="121" font-size="10.5" font-weight="700" fill="#f8fafc">SCORE</text>
   <text x="790" y="121" font-size="10.5" font-weight="700" fill="#f8fafc">STATUS</text>
   <text x="992" y="121" text-anchor="end" font-size="10.5" font-weight="700" fill="#f8fafc">DATE</text>
 

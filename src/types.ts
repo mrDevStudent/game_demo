@@ -8,9 +8,12 @@ export type SimPhase =
   | 'landing'
   | 'pre_briefing'
   | 'pre_playing'
+  | 'pre_complete'
   | 'post_briefing'
   | 'post_playing'
   | 'complete';
+
+export type SubmissionStageStatus = 'pre_completed' | 'completed';
 
 export type RoomId = 'classroom' | 'library' | 'canteen' | 'principal';
 
@@ -21,6 +24,21 @@ export type OptionLetter = 'A' | 'B' | 'C' | 'D';
 export type ArchiveStatus = 'active' | 'archived';
 
 export type CounselingAreaId = 'area1' | 'area2' | 'area3' | 'area4';
+
+export const COURSE_SECTIONS = [
+  'BSP 31001',
+  'BSP 32001',
+  'BSP 32002',
+  'BSP 32003',
+  'BSP 32004',
+  'BSP 32005',
+  'BSP 32006',
+  'BSP 32007',
+  'BSP 32008',
+  'BSP 32009',
+  'BSP 32010',
+  'BSP 32011',
+] as const;
 
 export interface DemographicsData {
   name: string;
@@ -33,6 +51,13 @@ export interface DemographicsData {
   consentTimestamp: string;
 }
 
+export interface QuestionFeedback {
+  title: string;
+  scenarioFocus: string;
+  learningFeedback: string;
+  keyLesson: string;
+}
+
 export interface PreSimulationQuestion {
   id: string;
   itemNumber: number;
@@ -40,6 +65,8 @@ export interface PreSimulationQuestion {
   areaTitle: string;
   prompt: string;
   options: Record<OptionLetter, string>;
+  correctOption: OptionLetter;
+  feedback: QuestionFeedback;
 }
 
 export interface PreSimulationAnswer {
@@ -64,6 +91,8 @@ export interface PatientQuestion {
   scale?: number;
   prompt: string;
   options: Record<OptionLetter, string>;
+  correctOption: OptionLetter;
+  feedback: QuestionFeedback;
 }
 
 export interface RoomConfig {
@@ -119,10 +148,54 @@ export interface SpatialSample {
   z: number;
 }
 
-export interface QuestResult {
+export interface ParticipantAccount {
+  accountKey: string;
+  participant: string;
+  submissionId: string;
+  demographics: {
+    name: string;
+    age: number;
+    gender: GenderOption;
+    genderOther: string;
+    section: string;
+    consented: boolean;
+    consentTimestamp: string;
+  };
+  character: AvatarGender;
+  preScorePercent: number;
+  preAnsweredCount: number;
+  preDurationMs: number;
+  postCompleted: boolean;
+  createdAtMs?: number;
+  updatedAtMs?: number;
+}
+
+export interface PreSimulationResult {
+  accountKey: string;
+  submissionId: string;
   participant: string;
   demographics: {
-    name: string | null;
+    name: string;
+    age: number;
+    gender: GenderOption;
+    genderOther: string;
+    section: string;
+    consented: boolean;
+    consentTimestamp: string;
+  };
+  character: AvatarGender;
+  preDurationMs: number;
+  preAnswers: PreSimulationAnswer[];
+  preScorePercent: number;
+}
+
+export interface QuestResult {
+  accountKey?: string;
+  submissionId?: string;
+  stageStatus?: SubmissionStageStatus;
+  participant: string;
+  demographics: {
+    name: string;
     age: number;
     gender: GenderOption;
     genderOther: string;
@@ -133,6 +206,8 @@ export interface QuestResult {
   character: AvatarGender;
   durationMs: number;
   preDurationMs: number;
+  preScorePercentOverride?: number;
+  preAnsweredCountOverride?: number;
   totalAnswered: number;
   roomOrder: RoomId[];
   preAnswers: PreSimulationAnswer[];
@@ -144,6 +219,8 @@ export interface QuestResult {
 
 export interface QuestArchiveRecord {
   id: string;
+  accountKey?: string;
+  stageStatus: SubmissionStageStatus;
   participant: string;
   demographics: {
     name: string;

@@ -132,7 +132,7 @@ export const GameplayHud: React.FC<GameplayHudProps> = ({
 
   const instructionText =
     campusMode === 'outdoor'
-      ? 'Walk into any room entrance'
+      ? 'Walk into any area entrance'
       : campusMode === 'room_walk'
         ? 'Follow the arrow to sit at the desk chair'
         : 'Finish all 5 clients (A / B / C / D)';

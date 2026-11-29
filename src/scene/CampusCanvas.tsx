@@ -69,7 +69,9 @@ interface CampusCanvasProps {
   sessionResetKey: number;
   followCamera: boolean;
   joystickRef: React.MutableRefObject<JoystickInput>;
-  submitAnswerRef: React.MutableRefObject<((option: OptionLetter) => void) | null>;
+  submitAnswerRef: React.MutableRefObject<
+    ((option: OptionLetter, responseTimeMsOverride?: number) => void) | null
+  >;
   leaveRoomRef: React.MutableRefObject<(() => void) | null>;
   retryModelsRef?: React.MutableRefObject<(() => void) | null>;
   onModelsLoaded: () => void;
@@ -935,11 +937,11 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
           callbacksRef.current.onToast(`Entered ${room.name}. Finish all 5 questions to unlock exit.`);
         }
       } catch (err) {
-        console.error('Failed to spawn room NPCs:', err);
+        console.error('Failed to spawn area NPCs:', err);
         const detail =
           err instanceof Error && err.message
             ? err.message
-            : 'Failed to load room NPC models.';
+            : 'Failed to load area NPC models.';
         callbacksRef.current.onToast(detail);
         exitToOutdoor(roomId);
       } finally {
@@ -960,11 +962,11 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
         return;
       }
       if (campusMode === 'room_walk') {
-        exitToOutdoor(activeRoomId, `${room.name} complete (5/5)! Choose another room.`);
+        exitToOutdoor(activeRoomId, `${room.name} complete (5/5)! Choose another area.`);
       }
     };
 
-    submitAnswerRef.current = (option: OptionLetter) => {
+    submitAnswerRef.current = (option: OptionLetter, responseTimeMsOverride?: number) => {
       if (campusMode !== 'seated_first_person' || !activeRoomId || currentDeskNpcIdx === -1) return;
       const npc = roomNpcs[currentDeskNpcIdx];
       if (!npc || npc.state !== 'at_desk') return;
@@ -974,7 +976,10 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
 
       const nowPerf = performance.now();
       const stageStartPerf = stage === 'pre' ? telemetry.preStartPerf : telemetry.questStartPerf;
-      const responseTimeMs = Math.max(0, Math.round(nowPerf - questionShownAtPerf));
+      const responseTimeMs =
+        typeof responseTimeMsOverride === 'number' && Number.isFinite(responseTimeMsOverride)
+          ? Math.max(0, Math.round(responseTimeMsOverride))
+          : Math.max(0, Math.round(nowPerf - questionShownAtPerf));
       const answeredAtMs = Math.max(0, Math.round(nowPerf - stageStartPerf));
 
       const answer: QuestionnaireAnswer = {
@@ -1094,7 +1099,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
         const result: QuestResult = {
           participant: participantCode,
           demographics: {
-            name: demo?.name.trim() ? demo.name.trim() : null,
+            name: (demo?.name ?? '').trim(),
             age: demo?.age ?? 0,
             gender: demo?.gender ?? activeAvatar,
             genderOther: demo?.gender === 'other' ? (demo.genderOther ?? '').trim() : '',
@@ -1116,6 +1121,20 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
 
         window.setTimeout(() => {
           if (!disposed) {
+            clearRoomNpcs();
+            campusMode = 'outdoor';
+            activeRoomId = null;
+            world.campusGroup.visible = true;
+            world.roomGroup.visible = false;
+            scene.background = outdoorSky;
+            scene.fog = createOutdoorFog();
+            player.x = 0;
+            player.z = 0;
+            player.heading = 0;
+            camYaw = 0;
+            moveBasisYaw = 0;
+            snapNextCamera = true;
+            callbacksRef.current.onModeChange('outdoor', null);
             callbacksRef.current.onQuestComplete(result);
           }
         }, 620);
@@ -1129,7 +1148,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
           if (!disposed && activeRoomId === completedRoomId) {
             exitToOutdoor(
               completedRoomId,
-              `${completedRoomName} complete (5/5)! Choose another room.`
+              `${completedRoomName} complete (5/5)! Choose another area.`
             );
           }
         }, 1250);
@@ -1167,6 +1186,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
 
       telemetry.completed = false;
       telemetry.nextSampleSec = 0;
+      telemetry.moveTimeSec = 0;
       if (stage === 'pre') {
         telemetry.preStartPerf = nowPerf;
         telemetry.events.push({
@@ -1370,7 +1390,9 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
         const isStaticPreview =
           currentPhase === 'landing' ||
           currentPhase === 'pre_briefing' ||
-          currentPhase === 'post_briefing';
+          currentPhase === 'pre_complete' ||
+          currentPhase === 'post_briefing' ||
+          currentPhase === 'complete';
         const isSimPlaying = currentPhase === 'pre_playing' || currentPhase === 'post_playing';
         const activeStage = getActiveStage(currentPhase);
 

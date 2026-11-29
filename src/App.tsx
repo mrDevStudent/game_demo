@@ -1,23 +1,35 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, Maximize2, Minimize2, ShieldCheck, VideoOff, Volume2, VolumeX } from 'lucide-react';
 import { CampusCanvas, JoystickInput } from './scene/CampusCanvas';
-import { DemographicsLanding } from './components/DemographicsLanding';
+import { DemographicsLanding, LandingAuthMode } from './components/DemographicsLanding';
 import { BriefingOverlay } from './components/BriefingOverlay';
+import { PreCompletionSummary } from './components/PreCompletionSummary';
 import { GameplayHud } from './components/GameplayHud';
 import { QuestionnaireOverlay } from './components/QuestionnaireOverlay';
 import { CompletionSummary } from './components/CompletionSummary';
 import { AdminDashboard } from './components/AdminDashboard';
 import { ErrorBoundary } from './components/ErrorBoundary';
-import { saveQuestSubmission } from './services/firebaseArchive';
+import {
+  computeParticipantAccountKey,
+  lookupParticipantAccount,
+  savePostSimulationForAccount,
+  savePreSimulationAccount,
+} from './services/firebaseArchive';
 import { soundEngine } from './audio/soundEngine';
-import { TOTAL_PRE_QUESTIONS, TOTAL_QUESTIONNAIRES } from './data/questionnaires';
+import {
+  calculatePreScorePercent,
+  TOTAL_PRE_QUESTIONS,
+  TOTAL_QUESTIONNAIRES,
+} from './data/questionnaires';
 import {
   AvatarGender,
   CampusMode,
   DemographicsData,
   OptionLetter,
+  ParticipantAccount,
   PatientQuestion,
   PreSimulationAnswer,
+  PreSimulationResult,
   QuestResult,
   RoomId,
   RoomProgress,
@@ -25,12 +37,21 @@ import {
   SimulationStage,
 } from './types';
 
+function generateParticipantCode(): string {
+  const chars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  return Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
+}
+
 export default function App() {
   const [phase, setPhase] = useState<SimPhase>('landing');
+  const [landingMode, setLandingMode] = useState<LandingAuthMode>('pre');
+  const [initialLookupName, setInitialLookupName] = useState('');
   const [selectedAvatar, setSelectedAvatar] = useState<AvatarGender>('female');
   const [demographics, setDemographics] = useState<DemographicsData | null>(null);
+  const [activeAccount, setActiveAccount] = useState<ParticipantAccount | null>(null);
   const [preAnswers, setPreAnswers] = useState<PreSimulationAnswer[]>([]);
   const [preDurationMs, setPreDurationMs] = useState(0);
+  const [preResult, setPreResult] = useState<PreSimulationResult | null>(null);
   const [modelsLoaded, setModelsLoaded] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
 
@@ -57,7 +78,9 @@ export default function App() {
   const [followCamera, setFollowCamera] = useState(false);
 
   const joystickRef = useRef<JoystickInput>({ active: false, x: 0, y: 0 });
-  const submitAnswerRef = useRef<((option: OptionLetter) => void) | null>(null);
+  const submitAnswerRef = useRef<
+    ((option: OptionLetter, responseTimeMsOverride?: number) => void) | null
+  >(null);
   const leaveRoomRef = useRef<(() => void) | null>(null);
   const retryModelsRef = useRef<(() => void) | null>(null);
   const toastTimerRef = useRef<number | null>(null);
@@ -215,9 +238,25 @@ export default function App() {
   const handleDemographicsSubmit = useCallback((data: DemographicsData) => {
     soundEngine.playSfx('click');
     soundEngine.startMusic();
+    setActiveAccount(null);
+    setPreResult(null);
     setDemographics(data);
     setSelectedAvatar(data.avatar);
     setPhase('pre_briefing');
+  }, []);
+
+  const handleResumePostAccount = useCallback((account: ParticipantAccount) => {
+    soundEngine.playSfx('click');
+    soundEngine.startMusic();
+    setActiveAccount(account);
+    setPreAnswers([]);
+    setPreDurationMs(account.preDurationMs);
+    setDemographics({
+      ...account.demographics,
+      avatar: account.character,
+    });
+    setSelectedAvatar(account.character);
+    setPhase('post_briefing');
   }, []);
 
   const handleBeginPreSim = useCallback(() => {
@@ -227,17 +266,73 @@ export default function App() {
     setPhase('pre_playing');
   }, []);
 
+  const persistPreSimulation = useCallback(async (payload: PreSimulationResult) => {
+    setArchiveState('saving');
+    setArchiveError(null);
+    try {
+      await savePreSimulationAccount(payload);
+      setArchiveState('saved');
+    } catch (err) {
+      setArchiveState('error');
+      setArchiveError(err instanceof Error ? 'Save failed' : 'Save failed');
+    }
+  }, []);
+
   const handlePreSimComplete = useCallback(
-    (answers: PreSimulationAnswer[], durationMs: number) => {
+    async (answers: PreSimulationAnswer[], durationMs: number) => {
       soundEngine.playSfx('complete');
+      soundEngine.softenMusic();
       setPreAnswers(answers);
       setPreDurationMs(durationMs);
       setActiveQuestion(null);
       setRoomCounter(null);
       setElapsedMs(0);
-      setPhase('post_briefing');
+
+      const demo = demographics;
+      if (!demo) {
+        setPhase('landing');
+        return;
+      }
+      const participantCode = generateParticipantCode();
+      const submissionId = `${participantCode}_${Date.now()}`;
+      const accountKey = await computeParticipantAccountKey(demo.name);
+      const preScorePercent = calculatePreScorePercent(answers);
+
+      const nextPreResult: PreSimulationResult = {
+        accountKey,
+        submissionId,
+        participant: participantCode,
+        demographics: {
+          name: demo.name.trim(),
+          age: demo.age,
+          gender: demo.gender,
+          genderOther: demo.gender === 'other' ? demo.genderOther.trim() : '',
+          section: demo.section,
+          consented: demo.consented,
+          consentTimestamp: demo.consentTimestamp,
+        },
+        character: selectedAvatar,
+        preDurationMs: durationMs,
+        preAnswers: answers,
+        preScorePercent,
+      };
+
+      setPreResult(nextPreResult);
+      setActiveAccount({
+        accountKey,
+        participant: participantCode,
+        submissionId,
+        demographics: nextPreResult.demographics,
+        character: selectedAvatar,
+        preScorePercent,
+        preAnsweredCount: answers.length,
+        preDurationMs: durationMs,
+        postCompleted: false,
+      });
+      setPhase('pre_complete');
+      void persistPreSimulation(nextPreResult);
     },
-    []
+    [demographics, persistPreSimulation, selectedAvatar]
   );
 
   const handleBeginQuest = useCallback(() => {
@@ -263,43 +358,61 @@ export default function App() {
     []
   );
 
-  const handleSelectOption = useCallback((option: OptionLetter) => {
-    if (submitAnswerRef.current) {
-      submitAnswerRef.current(option);
-    }
-  }, []);
+  const handleSelectOption = useCallback(
+    (option: OptionLetter, responseTimeMsOverride?: number) => {
+      if (submitAnswerRef.current) {
+        submitAnswerRef.current(option, responseTimeMsOverride);
+      }
+    },
+    []
+  );
 
-  const persistQuestResult = useCallback(async (questResult: QuestResult) => {
-    setArchiveState('saving');
-    setArchiveError(null);
-    try {
-      await saveQuestSubmission(questResult);
-      setArchiveState('saved');
-    } catch (err) {
-      setArchiveState('error');
-      setArchiveError(err instanceof Error ? 'Save failed' : 'Save failed');
-    }
-  }, []);
+  const persistPostResult = useCallback(
+    async (questResult: QuestResult, account: ParticipantAccount) => {
+      setArchiveState('saving');
+      setArchiveError(null);
+      try {
+        await savePostSimulationForAccount(questResult, account);
+        setArchiveState('saved');
+      } catch (err) {
+        setArchiveState('error');
+        setArchiveError(err instanceof Error ? 'Save failed' : 'Save failed');
+      }
+    },
+    []
+  );
 
   const handleQuestComplete = useCallback(
     (questResult: QuestResult) => {
       soundEngine.playSfx('complete');
       soundEngine.softenMusic();
+      const account = activeAccount;
       const mergedResult: QuestResult = {
         ...questResult,
+        accountKey: account?.accountKey,
+        submissionId: account?.submissionId,
+        stageStatus: 'completed',
+        participant: account?.participant ?? questResult.participant,
+        demographics: account?.demographics ?? questResult.demographics,
         preAnswers,
-        preDurationMs,
+        preDurationMs: account?.preDurationMs ?? preDurationMs,
+        preScorePercentOverride: account?.preScorePercent,
+        preAnsweredCountOverride: account?.preAnsweredCount ?? 20,
       };
       setResult(mergedResult);
       setPhase('complete');
-      void persistQuestResult(mergedResult);
+      if (account) {
+        void persistPostResult(mergedResult, account);
+      }
     },
-    [persistQuestResult, preAnswers, preDurationMs]
+    [activeAccount, persistPostResult, preAnswers, preDurationMs]
   );
 
-  const handleRestartSession = useCallback(() => {
+  const resetToLanding = useCallback((targetMode: LandingAuthMode, lookupName = '') => {
     soundEngine.playSfx('click');
     setResult(null);
+    setPreResult(null);
+    setActiveAccount(null);
     setDemographics(null);
     setPreAnswers([]);
     setPreDurationMs(0);
@@ -309,6 +422,8 @@ export default function App() {
     setRoomCounter(null);
     setArchiveState('saving');
     setArchiveError(null);
+    setLandingMode(targetMode);
+    setInitialLookupName(lookupName);
     setSessionResetKey((k) => k + 1);
     setPhase('landing');
   }, []);
@@ -417,15 +532,19 @@ export default function App() {
           )}
         </div>
 
-        {/* Phase 1: Landing Page + Demographics & Informed Consent */}
+        {/* Phase 1: Landing Page (Pre-Sim Registration or Post-Sim Registered Name Sign In) */}
         {phase === 'landing' && (
           <DemographicsLanding
             modelsLoaded={modelsLoaded}
             modelsError={modelsError}
             selectedAvatar={selectedAvatar}
             initialData={demographics}
+            initialMode={landingMode}
+            initialLookupName={initialLookupName}
             onAvatarChange={handleAvatarChange}
-            onSubmit={handleDemographicsSubmit}
+            onLookupAccount={lookupParticipantAccount}
+            onSubmitPreRegistration={handleDemographicsSubmit}
+            onResumePostAccount={handleResumePostAccount}
             onRetryModels={handleRetryModels}
           />
         )}
@@ -444,12 +563,30 @@ export default function App() {
           />
         )}
 
-        {/* Phase 3: Part III Post-Simulation Briefing (3D Campus Simulation) */}
+        {/* Phase 2b: Pre-Simulation Complete (Saves Account & Score before returning later for Post-Sim) */}
+        {phase === 'pre_complete' && preResult && (
+          <PreCompletionSummary
+            preResult={preResult}
+            archiveState={archiveState}
+            archiveError={archiveError}
+            onRetryArchive={() => {
+              if (preResult) void persistPreSimulation(preResult);
+            }}
+            onDoneForLater={() => resetToLanding('pre', '')}
+            onGoToPostSignIn={() => resetToLanding('post', preResult.demographics.name)}
+          />
+        )}
+
+        {/* Phase 3: Part III Post-Simulation Briefing (Returning Registered Account) */}
         {phase === 'post_briefing' && demographics && (
           <BriefingOverlay
             stage="post"
             demographics={demographics}
-            preAnsweredCount={preAnswers.length}
+            preAnsweredCount={activeAccount?.preAnsweredCount ?? preAnswers.length}
+            preScorePercent={
+              activeAccount?.preScorePercent ?? calculatePreScorePercent(preAnswers)
+            }
+            participantCode={activeAccount?.participant}
             onBegin={handleBeginQuest}
           />
         )}
@@ -490,9 +627,9 @@ export default function App() {
             archiveState={archiveState}
             archiveError={archiveError}
             onRetryArchive={() => {
-              if (result) void persistQuestResult(result);
+              if (result && activeAccount) void persistPostResult(result, activeAccount);
             }}
-            onRestart={handleRestartSession}
+            onRestart={() => resetToLanding('pre', '')}
           />
         )}
 

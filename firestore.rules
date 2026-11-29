@@ -11,6 +11,10 @@ service cloud.firestore {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
 
+    function isValidAccountKey(key) {
+      return key is string && key.size() == 36 && key.matches('^acc_[a-f0-9]{32}$');
+    }
+
     function incoming() {
       return request.resource.data;
     }
@@ -43,7 +47,7 @@ service cloud.firestore {
       return d is map
         && d.keys().hasAll(['name', 'age', 'gender', 'section', 'consented', 'consentTimestamp'])
         && d.keys().hasOnly(['name', 'age', 'gender', 'genderOther', 'section', 'consented', 'consentTimestamp'])
-        && d.name is string && d.name.size() <= 80
+        && d.name is string && d.name.size() >= 1 && d.name.size() <= 80
         && d.age is number && d.age >= 7 && d.age <= 99
         && (d.gender == 'female' || d.gender == 'male' || d.gender == 'other')
         && (!('genderOther' in d) || (d.genderOther is string && d.genderOther.size() <= 60))
@@ -51,6 +55,49 @@ service cloud.firestore {
         && d.section is string && d.section.size() >= 1 && d.section.size() <= 60
         && d.consented == true
         && d.consentTimestamp is string && d.consentTimestamp.size() >= 10 && d.consentTimestamp.size() <= 40;
+    }
+
+    function isValidParticipantAccount(data) {
+      return data.keys().hasAll([
+          'accountKey',
+          'participant',
+          'submissionId',
+          'demographics',
+          'character',
+          'preScorePercent',
+          'preAnsweredCount',
+          'preDurationMs',
+          'postCompleted',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'accountKey',
+          'participant',
+          'submissionId',
+          'demographics',
+          'character',
+          'preScorePercent',
+          'preAnsweredCount',
+          'preDurationMs',
+          'postCompleted',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isValidAccountKey(data.accountKey)
+        && data.participant is string
+        && data.participant.size() >= 6
+        && data.participant.size() <= 12
+        && data.participant.matches('^[A-Z0-9]+$')
+        && isValidId(data.submissionId)
+        && isValidDemographics(data.demographics)
+        && (data.character == 'female' || data.character == 'male')
+        && data.preScorePercent is number && data.preScorePercent >= 0 && data.preScorePercent <= 100
+        && data.preAnsweredCount is number && data.preAnsweredCount == 20
+        && data.preDurationMs is number && data.preDurationMs >= 0 && data.preDurationMs <= 7200000
+        && data.postCompleted is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
     }
 
     function isValidSubmissionPayload(data) {
@@ -72,6 +119,8 @@ service cloud.firestore {
           'updatedAt'
         ])
         && data.keys().hasOnly([
+          'accountKey',
+          'stageStatus',
           'participant',
           'demographics',
           'character',
@@ -91,6 +140,8 @@ service cloud.firestore {
           'createdAt',
           'updatedAt'
         ])
+        && (!('accountKey' in data) || isValidAccountKey(data.accountKey))
+        && (!('stageStatus' in data) || (data.stageStatus == 'pre_completed' || data.stageStatus == 'completed'))
         && data.participant is string
         && data.participant.size() >= 6
         && data.participant.size() <= 12
@@ -99,12 +150,12 @@ service cloud.firestore {
         && (data.character == 'female' || data.character == 'male')
         && data.durationMs is number && data.durationMs >= 0 && data.durationMs <= 7200000
         && (!('preDurationMs' in data) || (data.preDurationMs is number && data.preDurationMs >= 0 && data.preDurationMs <= 7200000))
-        && data.totalAnswered is number && data.totalAnswered >= 1 && data.totalAnswered <= 20
-        && data.roomOrder is list && data.roomOrder.size() >= 1 && data.roomOrder.size() <= 4
-        && data.roomOrder[0] is string
+        && data.totalAnswered is number && data.totalAnswered >= 0 && data.totalAnswered <= 20
+        && data.roomOrder is list && data.roomOrder.size() <= 4
+        && (data.roomOrder.size() == 0 || data.roomOrder[0] is string)
         && (!('preAnswers' in data) || (data.preAnswers is list && data.preAnswers.size() >= 1 && data.preAnswers.size() <= 20 && data.preAnswers[0] is map))
-        && data.answers is list && data.answers.size() >= 1 && data.answers.size() <= 20
-        && data.answers[0] is map
+        && data.answers is list && data.answers.size() <= 20
+        && (data.answers.size() == 0 || data.answers[0] is map)
         && (!('distance' in data) || (data.distance is number && data.distance >= 0 && data.distance <= 50000))
         && data.moveTimeMs is number && data.moveTimeMs >= 0 && data.moveTimeMs <= 7200000
         && data.events is list && data.events.size() <= 500
@@ -125,50 +176,143 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
-    // 4. Quest Submissions Archive (participants may create; only verified admin may read/edit/archive; NO delete)
+    // 4. Participant Accounts (name-hash lookup for Post-Simulation sign-in; no listing; atomic paired writes)
+    match /participantAccounts/{accountKey} {
+      allow get: if isValidId(accountKey) && isValidAccountKey(accountKey);
+      allow list: if isVerifiedAdminEmail();
+
+      allow create: if isValidId(accountKey)
+        && isValidAccountKey(accountKey)
+        && isValidParticipantAccount(incoming())
+        && incoming().accountKey == accountKey
+        && incoming().postCompleted == false
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/questSubmissions/$(incoming().submissionId))
+        && getAfter(/databases/$(database)/documents/questSubmissions/$(incoming().submissionId)).data.accountKey == accountKey
+        && getAfter(/databases/$(database)/documents/questSubmissions/$(incoming().submissionId)).data.stageStatus == 'pre_completed';
+
+      allow update: if isValidId(accountKey)
+        && isValidAccountKey(accountKey)
+        && isValidParticipantAccount(incoming())
+        && incoming().accountKey == existing().accountKey
+        && incoming().participant == existing().participant
+        && incoming().submissionId == existing().submissionId
+        && incoming().preScorePercent == existing().preScorePercent
+        && incoming().preAnsweredCount == existing().preAnsweredCount
+        && incoming().preDurationMs == existing().preDurationMs
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          (
+            existing().postCompleted == false
+            && incoming().diff(existing()).affectedKeys().hasOnly(['postCompleted', 'character', 'updatedAt'])
+            && incoming().postCompleted == true
+            && incoming().demographics == existing().demographics
+            && getAfter(/databases/$(database)/documents/questSubmissions/$(existing().submissionId)).data.stageStatus == 'completed'
+          )
+          ||
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly(['demographics', 'character', 'updatedAt'])
+            && incoming().postCompleted == existing().postCompleted
+          )
+        );
+
+      allow delete: if false;
+    }
+
+    // 5. Quest Submissions Archive (atomic two-stage create & post-test completion; admin read/edit/archive; NO delete)
     match /questSubmissions/{submissionId} {
       allow get: if isValidId(submissionId) && isAdmin();
       allow list: if isVerifiedAdminEmail();
 
       allow create: if isValidId(submissionId)
         && isValidSubmissionPayload(incoming())
+        && ('accountKey' in incoming())
+        && isValidAccountKey(incoming().accountKey)
+        && ('stageStatus' in incoming())
+        && incoming().stageStatus == 'pre_completed'
         && !('distance' in incoming())
         && ('preAnswers' in incoming())
         && incoming().preAnswers.size() == 20
         && ('preDurationMs' in incoming())
+        && incoming().totalAnswered == 0
+        && incoming().answers.size() == 0
+        && incoming().durationMs == 0
         && incoming().archiveStatus == 'active'
         && incoming().adminNotes == ''
         && incoming().editedBy == ''
         && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey))
+        && getAfter(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey)).data.submissionId == submissionId
+        && getAfter(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey)).data.postCompleted == false;
 
       allow update: if isValidId(submissionId)
-        && isAdmin()
         && isValidSubmissionPayload(incoming())
-        && incoming().diff(existing()).affectedKeys().hasOnly([
-          'demographics',
-          'character',
-          'preAnswers',
-          'answers',
-          'archiveStatus',
-          'adminNotes',
-          'editedBy',
-          'updatedAt'
-        ])
         && incoming().participant == existing().participant
-        && incoming().durationMs == existing().durationMs
-        && (!('preDurationMs' in existing()) || incoming().preDurationMs == existing().preDurationMs)
-        && incoming().totalAnswered == existing().totalAnswered
-        && incoming().roomOrder == existing().roomOrder
-        && (!('preAnswers' in existing()) || ('preAnswers' in incoming() && incoming().preAnswers.size() == existing().preAnswers.size()))
-        && incoming().answers.size() == existing().answers.size()
-        && (!('distance' in existing()) || ('distance' in incoming() && incoming().distance == existing().distance))
-        && incoming().moveTimeMs == existing().moveTimeMs
-        && incoming().events == existing().events
-        && incoming().samples == existing().samples
+        && (!('accountKey' in existing()) || ('accountKey' in incoming() && incoming().accountKey == existing().accountKey))
+        && (!('preDurationMs' in existing()) || ('preDurationMs' in incoming() && incoming().preDurationMs == existing().preDurationMs))
         && incoming().createdAt == existing().createdAt
-        && incoming().editedBy == request.auth.token.email
-        && incoming().updatedAt == request.time;
+        && incoming().updatedAt == request.time
+        && (
+          (
+            ('stageStatus' in existing())
+            && existing().stageStatus == 'pre_completed'
+            && ('stageStatus' in incoming())
+            && incoming().stageStatus == 'completed'
+            && ('accountKey' in existing())
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'stageStatus',
+              'character',
+              'durationMs',
+              'totalAnswered',
+              'roomOrder',
+              'answers',
+              'moveTimeMs',
+              'events',
+              'samples',
+              'updatedAt'
+            ])
+            && (!('preAnswers' in existing()) || ('preAnswers' in incoming() && incoming().preAnswers == existing().preAnswers))
+            && incoming().totalAnswered == 20
+            && incoming().answers.size() == 20
+            && incoming().roomOrder.size() >= 1
+            && incoming().demographics == existing().demographics
+            && incoming().archiveStatus == existing().archiveStatus
+            && incoming().adminNotes == existing().adminNotes
+            && incoming().editedBy == existing().editedBy
+            && exists(/databases/$(database)/documents/participantAccounts/$(existing().accountKey))
+            && get(/databases/$(database)/documents/participantAccounts/$(existing().accountKey)).data.submissionId == submissionId
+            && getAfter(/databases/$(database)/documents/participantAccounts/$(existing().accountKey)).data.postCompleted == true
+          )
+          ||
+          (
+            isAdmin()
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'demographics',
+              'character',
+              'preAnswers',
+              'answers',
+              'archiveStatus',
+              'adminNotes',
+              'editedBy',
+              'updatedAt'
+            ])
+            && (!('stageStatus' in existing()) || ('stageStatus' in incoming() && incoming().stageStatus == existing().stageStatus))
+            && (!('preAnswers' in existing()) || ('preAnswers' in incoming() && incoming().preAnswers.size() == existing().preAnswers.size()))
+            && incoming().durationMs == existing().durationMs
+            && incoming().totalAnswered == existing().totalAnswered
+            && incoming().roomOrder == existing().roomOrder
+            && incoming().answers.size() == existing().answers.size()
+            && (!('distance' in existing()) || ('distance' in incoming() && incoming().distance == existing().distance))
+            && incoming().moveTimeMs == existing().moveTimeMs
+            && incoming().events == existing().events
+            && incoming().samples == existing().samples
+            && incoming().editedBy == request.auth.token.email
+          )
+        );
 
       // Strict No-Delete Policy: not even admin can delete archive records
       allow delete: if false;

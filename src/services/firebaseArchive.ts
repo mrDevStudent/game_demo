@@ -17,21 +17,23 @@ import {
   orderBy,
   query,
   serverTimestamp,
-  setDoc,
   Timestamp,
-  updateDoc,
+  writeBatch,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
 import {
   ArchiveStatus,
   AvatarGender,
   GenderOption,
+  ParticipantAccount,
   PreSimulationAnswer,
+  PreSimulationResult,
   QuestArchiveRecord,
   QuestionnaireAnswer,
   QuestResult,
   RoomId,
   SpatialSample,
+  SubmissionStageStatus,
   TelemetryEvent,
 } from '../types';
 
@@ -44,6 +46,7 @@ export const ADMIN_EMAILS: readonly string[] = [
   'emmanuelroberttenorio@gmail.com',
 ];
 const COLLECTION_NAME = 'questSubmissions';
+const ACCOUNTS_COLLECTION = 'participantAccounts';
 
 export enum OperationType {
   CREATE = 'create',
@@ -135,6 +138,94 @@ export async function checkIsAdminUser(user: User | null): Promise<boolean> {
   }
 }
 
+export function normalizeParticipantName(name: string): string {
+  return name.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function sha256HexFallback(input: string): string {
+  const bytes = new TextEncoder().encode(input);
+  const K = new Uint32Array([
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+  ]);
+  const H = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  const bitLen = bytes.length * 8;
+  const paddedLen = Math.ceil((bytes.length + 9) / 64) * 64;
+  const padded = new Uint8Array(paddedLen);
+  padded.set(bytes);
+  padded[bytes.length] = 0x80;
+  const view = new DataView(padded.buffer);
+  view.setUint32(paddedLen - 8, Math.floor(bitLen / 0x100000000), false);
+  view.setUint32(paddedLen - 4, bitLen >>> 0, false);
+
+  const w = new Uint32Array(64);
+  const rotr = (x: number, n: number) => (x >>> n) | (x << (32 - n));
+
+  for (let offset = 0; offset < paddedLen; offset += 64) {
+    for (let i = 0; i < 16; i += 1) {
+      w[i] = view.getUint32(offset + i * 4, false);
+    }
+    for (let i = 16; i < 64; i += 1) {
+      const s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >>> 3);
+      const s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >>> 10);
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+    let [a, b, c, d, e, f, g, h] = H;
+    for (let i = 0; i < 64; i += 1) {
+      const S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
+      const ch = (e & f) ^ (~e & g);
+      const temp1 = (h + S1 + ch + K[i] + w[i]) >>> 0;
+      const S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
+      const maj = (a & b) ^ (a & c) ^ (b & c);
+      const temp2 = (S0 + maj) >>> 0;
+      h = g;
+      g = f;
+      f = e;
+      e = (d + temp1) >>> 0;
+      d = c;
+      c = b;
+      b = a;
+      a = (temp1 + temp2) >>> 0;
+    }
+    H[0] = (H[0] + a) >>> 0;
+    H[1] = (H[1] + b) >>> 0;
+    H[2] = (H[2] + c) >>> 0;
+    H[3] = (H[3] + d) >>> 0;
+    H[4] = (H[4] + e) >>> 0;
+    H[5] = (H[5] + f) >>> 0;
+    H[6] = (H[6] + g) >>> 0;
+    H[7] = (H[7] + h) >>> 0;
+  }
+
+  return Array.from(H)
+    .map((word) => word.toString(16).padStart(8, '0'))
+    .join('');
+}
+
+export async function computeParticipantAccountKey(name: string): Promise<string> {
+  const normalized = normalizeParticipantName(name);
+  let hex = '';
+  if (typeof globalThis.crypto?.subtle?.digest === 'function') {
+    const encoded = new TextEncoder().encode(normalized);
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', encoded);
+    hex = Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, '0'))
+      .join('');
+  } else {
+    hex = sha256HexFallback(normalized);
+  }
+  return `acc_${hex.slice(0, 32)}`;
+}
+
 function downsampleSpatialSamples(raw: [number, number, number][]): SpatialSample[] {
   const maxItems = 1400;
   if (raw.length <= maxItems) {
@@ -163,56 +254,154 @@ function normalizeGender(raw: unknown): GenderOption {
   return 'female';
 }
 
-export async function saveQuestSubmission(result: QuestResult): Promise<string> {
-  const cleanParticipant = result.participant.replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'PART01';
-  const docId = `${cleanParticipant}_${Date.now()}`;
-  const path = `${COLLECTION_NAME}/${docId}`;
-  const gender = normalizeGender(result.demographics.gender);
+function toMillis(val: unknown): number {
+  if (val instanceof Timestamp) return val.toMillis();
+  if (typeof val === 'number') return val;
+  return Date.now();
+}
+
+export async function lookupParticipantAccount(name: string): Promise<ParticipantAccount | null> {
+  const normalized = normalizeParticipantName(name);
+  if (!normalized) return null;
+  const accountKey = await computeParticipantAccountKey(normalized);
+  const path = `${ACCOUNTS_COLLECTION}/${accountKey}`;
+  try {
+    const snap = await getDoc(doc(db, ACCOUNTS_COLLECTION, accountKey));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    const demo = (data.demographics ?? {}) as Record<string, unknown>;
+    return {
+      accountKey: String(data.accountKey ?? accountKey),
+      participant: String(data.participant ?? ''),
+      submissionId: String(data.submissionId ?? ''),
+      demographics: {
+        name: String(demo.name ?? ''),
+        age: Number(demo.age ?? 18),
+        gender: normalizeGender(demo.gender),
+        genderOther: String(demo.genderOther ?? ''),
+        section: String(demo.section ?? ''),
+        consented: Boolean(demo.consented),
+        consentTimestamp: String(demo.consentTimestamp ?? ''),
+      },
+      character: data.character === 'male' ? 'male' : 'female',
+      preScorePercent: Number(data.preScorePercent ?? 0),
+      preAnsweredCount: Number(data.preAnsweredCount ?? 20),
+      preDurationMs: Number(data.preDurationMs ?? 0),
+      postCompleted: Boolean(data.postCompleted),
+      createdAtMs: toMillis(data.createdAt),
+      updatedAtMs: toMillis(data.updatedAt),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function savePreSimulationAccount(preResult: PreSimulationResult): Promise<void> {
+  const cleanParticipant =
+    preResult.participant.replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'PART01';
+  const accountKey = preResult.accountKey;
+  const submissionId = preResult.submissionId;
+  const path = `${COLLECTION_NAME}/${submissionId}`;
+
+  const gender = normalizeGender(preResult.demographics.gender);
   const genderOther =
     gender === 'other'
-      ? (result.demographics.genderOther || 'Unspecified').trim().slice(0, 60)
+      ? (preResult.demographics.genderOther || 'Unspecified').trim().slice(0, 60)
       : '';
+  const demographicsPayload = {
+    name: preResult.demographics.name.trim().slice(0, 80) || 'Unnamed',
+    age: Math.min(99, Math.max(7, Math.round(preResult.demographics.age || 18))),
+    gender,
+    genderOther,
+    section: (preResult.demographics.section || 'Unspecified').trim().slice(0, 60),
+    consented: true,
+    consentTimestamp: (
+      preResult.demographics.consentTimestamp || new Date().toISOString()
+    ).slice(0, 40),
+  };
+  const avatar: AvatarGender = preResult.character === 'male' ? 'male' : 'female';
+  const cleanPreDuration = Math.min(7200000, Math.max(0, Math.round(preResult.preDurationMs || 0)));
+  const cleanPreScore = Math.min(100, Math.max(0, Math.round(preResult.preScorePercent)));
 
-  const payload = {
+  const batch = writeBatch(db);
+
+  batch.set(doc(db, ACCOUNTS_COLLECTION, accountKey), {
+    accountKey,
     participant: cleanParticipant,
-    demographics: {
-      name: (result.demographics.name ?? '').trim().slice(0, 80),
-      age: Math.min(99, Math.max(7, Math.round(result.demographics.age || 18))),
-      gender,
-      genderOther,
-      section: (result.demographics.section || 'Unspecified').trim().slice(0, 60),
-      consented: true,
-      consentTimestamp: (result.demographics.consentTimestamp || new Date().toISOString()).slice(0, 40),
-    },
-    character: (result.character === 'male' ? 'male' : 'female') as AvatarGender,
-    durationMs: Math.min(7200000, Math.max(0, Math.round(result.durationMs))),
-    preDurationMs: Math.min(7200000, Math.max(0, Math.round(result.preDurationMs || 0))),
-    totalAnswered: Math.min(20, Math.max(1, Math.round(result.totalAnswered))),
-    roomOrder: result.roomOrder.slice(0, 4),
-    preAnswers: result.preAnswers.slice(0, 20),
-    answers: result.answers.slice(0, 20),
-    moveTimeMs: Math.min(7200000, Math.max(0, Math.round(result.moveTimeMs))),
-    events: result.events.slice(0, 500),
-    samples: downsampleSpatialSamples(result.samples),
+    submissionId,
+    demographics: demographicsPayload,
+    character: avatar,
+    preScorePercent: cleanPreScore,
+    preAnsweredCount: 20,
+    preDurationMs: cleanPreDuration,
+    postCompleted: false,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.set(doc(db, COLLECTION_NAME, submissionId), {
+    accountKey,
+    stageStatus: 'pre_completed' as SubmissionStageStatus,
+    participant: cleanParticipant,
+    demographics: demographicsPayload,
+    character: avatar,
+    durationMs: 0,
+    preDurationMs: cleanPreDuration,
+    totalAnswered: 0,
+    roomOrder: [],
+    preAnswers: preResult.preAnswers.slice(0, 20),
+    answers: [],
+    moveTimeMs: 0,
+    events: [],
+    samples: [],
     archiveStatus: 'active' as ArchiveStatus,
     adminNotes: '',
     editedBy: '',
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
-  };
+  });
 
   try {
-    await setDoc(doc(db, COLLECTION_NAME, docId), payload);
-    return docId;
+    await batch.commit();
   } catch (error) {
-    handleFirestoreError(error, OperationType.CREATE, path);
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 
-function toMillis(val: unknown): number {
-  if (val instanceof Timestamp) return val.toMillis();
-  if (typeof val === 'number') return val;
-  return Date.now();
+export async function savePostSimulationForAccount(
+  result: QuestResult,
+  account: ParticipantAccount
+): Promise<string> {
+  const path = `${COLLECTION_NAME}/${account.submissionId}`;
+  const avatar: AvatarGender = result.character === 'male' ? 'male' : 'female';
+
+  const batch = writeBatch(db);
+
+  batch.update(doc(db, COLLECTION_NAME, account.submissionId), {
+    stageStatus: 'completed' as SubmissionStageStatus,
+    character: avatar,
+    durationMs: Math.min(7200000, Math.max(0, Math.round(result.durationMs))),
+    totalAnswered: 20,
+    roomOrder: result.roomOrder.slice(0, 4),
+    answers: result.answers.slice(0, 20),
+    moveTimeMs: Math.min(7200000, Math.max(0, Math.round(result.moveTimeMs))),
+    events: result.events.slice(0, 500),
+    samples: downsampleSpatialSamples(result.samples),
+    updatedAt: serverTimestamp(),
+  });
+
+  batch.update(doc(db, ACCOUNTS_COLLECTION, account.accountKey), {
+    postCompleted: true,
+    character: avatar,
+    updatedAt: serverTimestamp(),
+  });
+
+  try {
+    await batch.commit();
+    return account.submissionId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
 }
 
 export function subscribeArchiveRecords(
@@ -228,6 +417,9 @@ export function subscribeArchiveRecords(
         const demo = (data.demographics ?? {}) as Record<string, unknown>;
         return {
           id: d.id,
+          accountKey: typeof data.accountKey === 'string' ? data.accountKey : undefined,
+          stageStatus:
+            data.stageStatus === 'pre_completed' ? 'pre_completed' : 'completed',
           participant: String(data.participant ?? d.id),
           demographics: {
             name: String(demo.name ?? ''),
@@ -276,6 +468,7 @@ export async function updateArchiveRecord(
     answers: QuestionnaireAnswer[];
     archiveStatus: ArchiveStatus;
     adminNotes: string;
+    accountKey?: string;
   },
   editorEmail: string
 ): Promise<void> {
@@ -285,17 +478,18 @@ export async function updateArchiveRecord(
     gender === 'other'
       ? (updates.demographics.genderOther || 'Unspecified').trim().slice(0, 60)
       : '';
+  const normalizedDemographics = {
+    name: updates.demographics.name.trim().slice(0, 80),
+    age: Math.min(99, Math.max(7, Math.round(updates.demographics.age))),
+    gender,
+    genderOther,
+    section: updates.demographics.section.trim().slice(0, 60),
+    consented: true,
+    consentTimestamp: updates.demographics.consentTimestamp.slice(0, 40),
+  };
 
   const payload: Record<string, unknown> = {
-    demographics: {
-      name: updates.demographics.name.trim().slice(0, 80),
-      age: Math.min(99, Math.max(7, Math.round(updates.demographics.age))),
-      gender,
-      genderOther,
-      section: updates.demographics.section.trim().slice(0, 60),
-      consented: true,
-      consentTimestamp: updates.demographics.consentTimestamp.slice(0, 40),
-    },
+    demographics: normalizedDemographics,
     character: updates.character,
     answers: updates.answers,
     archiveStatus: updates.archiveStatus,
@@ -308,8 +502,18 @@ export async function updateArchiveRecord(
     payload.preAnswers = updates.preAnswers;
   }
 
+  const batch = writeBatch(db);
+  batch.update(doc(db, COLLECTION_NAME, id), payload);
+  if (updates.accountKey) {
+    batch.update(doc(db, ACCOUNTS_COLLECTION, updates.accountKey), {
+      demographics: normalizedDemographics,
+      character: updates.character,
+      updatedAt: serverTimestamp(),
+    });
+  }
+
   try {
-    await updateDoc(doc(db, COLLECTION_NAME, id), payload);
+    await batch.commit();
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }

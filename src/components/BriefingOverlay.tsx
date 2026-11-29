@@ -7,6 +7,8 @@ interface BriefingOverlayProps {
   stage: SimulationStage;
   demographics: DemographicsData;
   preAnsweredCount: number;
+  preScorePercent?: number;
+  participantCode?: string;
   onBack?: () => void;
   onBegin: () => void;
 }
@@ -15,6 +17,8 @@ export const BriefingOverlay: React.FC<BriefingOverlayProps> = ({
   stage,
   demographics,
   preAnsweredCount,
+  preScorePercent = 0,
+  participantCode,
   onBack,
   onBegin,
 }) => {
@@ -36,7 +40,9 @@ export const BriefingOverlay: React.FC<BriefingOverlayProps> = ({
           {stage === 'post' ? (
             <span className="inline-flex items-center gap-1 rounded-md bg-emerald-50 border border-emerald-200 px-2 py-0.5 text-[11px] font-semibold text-emerald-700 shrink-0">
               <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>Pre-Sim {preAnsweredCount}/{TOTAL_PRE_QUESTIONS}</span>
+              <span>
+                {participantCode ? `${participantCode} · ` : ''}Pre-Sim {preAnsweredCount}/{TOTAL_PRE_QUESTIONS} · {preScorePercent}%
+              </span>
             </span>
           ) : (
             <span className="inline-flex items-center gap-1 rounded-md bg-blue-50 border border-blue-200 px-2 py-0.5 text-[11px] font-semibold text-blue-700 shrink-0">
@@ -54,9 +60,25 @@ export const BriefingOverlay: React.FC<BriefingOverlayProps> = ({
           Gender: <span className="font-semibold text-slate-800">{genderLabel}</span> · 3D Avatar:{' '}
           <span className="font-semibold text-slate-800">{avatarLabel}</span>.{' '}
           {stage === 'pre'
-            ? `Visit Room 1 through Room 4 in any order inside the 3D campus to complete all ${totalForStage} Pre-Simulation client scenarios.`
-            : `Pre-Simulation is complete! Revisit Room 1 through Room 4 in the 3D campus to complete all ${totalForStage} Post-Simulation client scenarios.`}
+            ? `Visit Area 1 through Area 4 in any order inside the 3D campus to complete all ${totalForStage} Pre-Simulation client scenarios. Your registered name will save your progress for Post-Simulation.`
+            : `Welcome back! Revisit Area 1 through Area 4 in the 3D campus to complete all ${totalForStage} Post-Simulation client scenarios under your registered account.`}
         </p>
+
+        {stage === 'post' && (
+          <div className="mb-3 lg:mb-4 rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-800">
+                Pre-Simulation Score
+              </p>
+              <p className="text-[11px] text-emerald-700 leading-snug">
+                Completed {preAnsweredCount}/{TOTAL_PRE_QUESTIONS} scenarios. Answer keys remain hidden.
+              </p>
+            </div>
+            <span className="font-mono-tabular text-xl lg:text-2xl font-bold text-emerald-800 shrink-0">
+              {preScorePercent}%
+            </span>
+          </div>
+        )}
 
         <div className="space-y-1.5 lg:space-y-2 mb-3 lg:mb-4 rounded-xl border border-slate-200 bg-slate-50 p-3 lg:p-4 text-xs lg:text-sm">
           {stageRooms.map((room) => (
@@ -74,8 +96,8 @@ export const BriefingOverlay: React.FC<BriefingOverlayProps> = ({
 
         <p className="text-[11px] lg:text-xs text-slate-500 mb-3.5 lg:mb-5 leading-relaxed">
           {stage === 'pre'
-            ? 'Once you enter a room, follow the guide arrow to the desk chair and answer all 5 A/B/C/D client scenarios before exiting to the next room.'
-            : 'Follow the exact same process across Room 1 through Room 4—sit at the consultation desk and answer all 5 A/B/C/D client scenarios per room.'}
+            ? 'Once you enter an area, follow the guide arrow to the desk chair and answer all 5 A/B/C/D client scenarios before exiting to the next area.'
+            : 'Follow the exact same process across Area 1 through Area 4—sit at the consultation desk and answer all 5 A/B/C/D client scenarios per area.'}
         </p>
 
         <div className="flex items-center gap-2.5 lg:gap-3">

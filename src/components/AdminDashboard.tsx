@@ -17,7 +17,12 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { CAMPUS_ROOMS, PRE_SIMULATION_QUESTIONS } from '../data/questionnaires';
+import {
+  calculatePostScorePercent,
+  calculatePreScorePercent,
+  CAMPUS_ROOMS,
+  PRE_SIMULATION_QUESTIONS,
+} from '../data/questionnaires';
 import {
   checkIsAdminUser,
   signInAdminWithGoogle,
@@ -29,6 +34,7 @@ import {
 import {
   ArchiveStatus,
   AvatarGender,
+  COURSE_SECTIONS,
   formatGenderDisplay,
   GenderOption,
   OptionLetter,
@@ -269,6 +275,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ open, onClose })
     e.preventDefault();
     if (!selectedRecord || !authUser?.email) return;
 
+    if (!draftName.trim()) {
+      setEditError('Participant name cannot be empty.');
+      return;
+    }
     const parsedAge = Number(draftAge);
     if (!Number.isFinite(parsedAge) || parsedAge < 7 || parsedAge > 99) {
       setEditError('Age must be between 7 and 99.');
@@ -302,6 +312,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ open, onClose })
           answers: draftAnswers,
           archiveStatus: draftStatus,
           adminNotes: draftNotes.trim().slice(0, 1000),
+          accountKey: selectedRecord.accountKey,
         },
         authUser.email
       );
@@ -533,6 +544,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ open, onClose })
                 ) : (
                   filteredRecords.map((rec) => {
                     const active = selectedRecord?.id === rec.id;
+                    const isPreOnly = rec.stageStatus === 'pre_completed';
                     return (
                       <button
                         key={rec.id}
@@ -549,22 +561,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ open, onClose })
                           <span className="font-mono-tabular text-xs font-bold text-blue-700">
                             {rec.participant}
                           </span>
-                          <span
-                            className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
-                              rec.archiveStatus === 'archived'
-                                ? 'bg-amber-100 text-amber-800'
-                                : 'bg-emerald-100 text-emerald-800'
-                            }`}
-                          >
-                            {rec.archiveStatus}
-                          </span>
+                          <div className="flex items-center gap-1">
+                            {isPreOnly && (
+                              <span className="rounded px-1.5 py-0.5 text-[10px] font-bold uppercase bg-blue-100 text-blue-800">
+                                Pre Only
+                              </span>
+                            )}
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                                rec.archiveStatus === 'archived'
+                                  ? 'bg-amber-100 text-amber-800'
+                                  : 'bg-emerald-100 text-emerald-800'
+                              }`}
+                            >
+                              {rec.archiveStatus}
+                            </span>
+                          </div>
                         </div>
                         <p className="text-xs font-semibold text-slate-900 truncate">
                           {rec.demographics.name || 'Anonymous'} · {rec.demographics.section}
                         </p>
                         <div className="flex items-center justify-between text-[11px] text-slate-500 mt-1">
                           <span>
-                            {formatDuration(rec.durationMs)} · Pre {rec.preAnswers.length}/20 · Post {rec.totalAnswered}/20
+                            {isPreOnly
+                              ? `Pre ${calculatePreScorePercent(rec.preAnswers)}% · Post Pending`
+                              : `${formatDuration(rec.durationMs)} · Pre ${calculatePreScorePercent(rec.preAnswers)}% · Post ${calculatePostScorePercent(rec.answers)}%`}
                           </span>
                           <span>{new Date(rec.createdAtMs).toLocaleDateString()}</span>
                         </div>
@@ -594,6 +615,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ open, onClose })
                         <span className="font-mono-tabular text-lg font-bold text-blue-700">
                           {selectedRecord.participant}
                         </span>
+                        {selectedRecord.stageStatus === 'pre_completed' && (
+                          <span className="rounded-md px-2 py-0.5 text-[11px] font-bold uppercase bg-blue-100 text-blue-800">
+                            Pre-Sim Only
+                          </span>
+                        )}
                         <span
                           className={`rounded-md px-2 py-0.5 text-[11px] font-bold uppercase ${
                             selectedRecord.archiveStatus === 'archived'
@@ -711,8 +737,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ open, onClose })
                             type="text"
                             value={draftName}
                             maxLength={80}
+                            required
                             onChange={(e) => setDraftName(e.target.value)}
-                            placeholder="Blank = Anonymous"
+                            placeholder="Enter participant name"
                             className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-blue-600 focus:outline-none"
                           />
                         </div>
@@ -735,14 +762,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ open, onClose })
                           <label className="block text-[11px] font-semibold text-slate-600 mb-1">
                             Course &amp; Section
                           </label>
-                          <input
-                            type="text"
+                          <select
                             value={draftSection}
-                            maxLength={60}
-                            placeholder="e.g. BSIT 11001"
                             onChange={(e) => setDraftSection(e.target.value)}
-                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-blue-600 focus:outline-none"
-                          />
+                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-blue-600 focus:outline-none"
+                          >
+                            {draftSection &&
+                              !COURSE_SECTIONS.includes(
+                                draftSection as (typeof COURSE_SECTIONS)[number]
+                              ) && (
+                                <option value={draftSection}>{draftSection}</option>
+                              )}
+                            {COURSE_SECTIONS.map((item) => (
+                              <option key={item} value={item}>
+                                {item}
+                              </option>
+                            ))}
+                          </select>
                         </div>
 
                         <div>
@@ -878,56 +914,58 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ open, onClose })
                         </div>
                       )}
 
-                      <div>
-                        <p className="text-[11px] font-semibold text-slate-600 mb-2">
-                          Edit Post-Simulation Room Answers ({draftAnswers.length})
-                        </p>
-                        <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-200 divide-y divide-slate-100">
-                          {draftAnswers.map((ans, idx) => {
-                            const opts = questionLookup.get(ans.questionId);
-                            return (
-                              <div
-                                key={ans.questionId}
-                                className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 text-xs bg-slate-50/50"
-                              >
-                                <div className="min-w-0">
-                                  <span className="font-semibold text-slate-900">
-                                    {ans.roomName} · {ans.patientName}
-                                  </span>
-                                  <p className="text-[11px] text-slate-500 truncate">
-                                    {ans.selectedText}
-                                  </p>
-                                </div>
-                                <select
-                                  value={ans.selectedOption}
-                                  onChange={(e) => {
-                                    const letter = e.target.value as OptionLetter;
-                                    const updatedText = opts?.[letter] ?? ans.selectedText;
-                                    setDraftAnswers((prev) =>
-                                      prev.map((item, i) =>
-                                        i === idx
-                                          ? {
-                                              ...item,
-                                              selectedOption: letter,
-                                              selectedText: updatedText,
-                                            }
-                                          : item
-                                      )
-                                    );
-                                  }}
-                                  className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-blue-700 shrink-0"
+                      {draftAnswers.length > 0 && (
+                        <div>
+                          <p className="text-[11px] font-semibold text-slate-600 mb-2">
+                            Edit Post-Simulation Area Answers ({draftAnswers.length})
+                          </p>
+                          <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-200 divide-y divide-slate-100">
+                            {draftAnswers.map((ans, idx) => {
+                              const opts = questionLookup.get(ans.questionId);
+                              return (
+                                <div
+                                  key={ans.questionId}
+                                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 text-xs bg-slate-50/50"
                                 >
-                                  {(['A', 'B', 'C', 'D'] as OptionLetter[]).map((opt) => (
-                                    <option key={opt} value={opt}>
-                                      Option {opt}
-                                    </option>
-                                  ))}
-                                </select>
-                              </div>
-                            );
-                          })}
+                                  <div className="min-w-0">
+                                    <span className="font-semibold text-slate-900">
+                                      {ans.roomName} · {ans.patientName}
+                                    </span>
+                                    <p className="text-[11px] text-slate-500 truncate">
+                                      {ans.selectedText}
+                                    </p>
+                                  </div>
+                                  <select
+                                    value={ans.selectedOption}
+                                    onChange={(e) => {
+                                      const letter = e.target.value as OptionLetter;
+                                      const updatedText = opts?.[letter] ?? ans.selectedText;
+                                      setDraftAnswers((prev) =>
+                                        prev.map((item, i) =>
+                                          i === idx
+                                            ? {
+                                                ...item,
+                                                selectedOption: letter,
+                                                selectedText: updatedText,
+                                              }
+                                            : item
+                                        )
+                                      );
+                                    }}
+                                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-blue-700 shrink-0"
+                                  >
+                                    {(['A', 'B', 'C', 'D'] as OptionLetter[]).map((opt) => (
+                                      <option key={opt} value={opt}>
+                                        Option {opt}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              );
+                            })}
+                          </div>
                         </div>
-                      </div>
+                      )}
 
                       <div className="flex justify-end gap-2">
                         <button
@@ -960,7 +998,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ open, onClose })
                         Generated SVG Report Preview
                       </h3>
                       <span className="text-[11px] text-slate-400">
-                        {formatGenderDisplay(selectedRecord.demographics.gender, selectedRecord.demographics.genderOther)} · Pre ({selectedRecord.preAnswers.length}) &amp; Post ({selectedRecord.answers.length})
+                        {formatGenderDisplay(selectedRecord.demographics.gender, selectedRecord.demographics.genderOther)} · Pre {calculatePreScorePercent(selectedRecord.preAnswers)}% ·{' '}
+                        {selectedRecord.stageStatus === 'pre_completed'
+                          ? 'Post Pending'
+                          : `Post ${calculatePostScorePercent(selectedRecord.answers)}%`}
                       </span>
                     </div>
                     <div className="rounded-xl border border-slate-200 bg-slate-100 p-2 overflow-hidden">
