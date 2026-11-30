@@ -1,16 +1,31 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { Camera, Maximize2, Minimize2, ShieldCheck, VideoOff, Volume2, VolumeX } from 'lucide-react';
+import {
+  Camera,
+  ChevronDown,
+  ChevronUp,
+  Maximize2,
+  Minimize2,
+  Moon,
+  ShieldCheck,
+  SlidersHorizontal,
+  Sun,
+  VideoOff,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
 import { CampusCanvas, JoystickInput } from './scene/CampusCanvas';
 import { DemographicsLanding } from './components/DemographicsLanding';
 import { BriefingOverlay } from './components/BriefingOverlay';
 import { PreCompletionSummary } from './components/PreCompletionSummary';
 import { GameplayHud } from './components/GameplayHud';
 import { QuestionnaireOverlay } from './components/QuestionnaireOverlay';
+import { Part4SurveyOverlay } from './components/Part4SurveyOverlay';
 import { CompletionSummary } from './components/CompletionSummary';
 import { AdminDashboard } from './components/AdminDashboard';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   computeParticipantAccountKey,
+  listParticipantAccounts,
   lookupParticipantAccount,
   savePostSimulationForAccount,
   savePreSimulationAccount,
@@ -28,6 +43,7 @@ import {
   CampusMode,
   DemographicsData,
   OptionLetter,
+  Part4SurveyAnswer,
   ParticipantAccount,
   PatientQuestion,
   PreSimulationAnswer,
@@ -71,6 +87,7 @@ export default function App() {
 
   const [elapsedMs, setElapsedMs] = useState(0);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const [pendingPostResult, setPendingPostResult] = useState<QuestResult | null>(null);
   const [result, setResult] = useState<QuestResult | null>(null);
   const [archiveState, setArchiveState] = useState<'saving' | 'saved' | 'error'>('saving');
   const [archiveError, setArchiveError] = useState<string | null>(null);
@@ -80,8 +97,32 @@ export default function App() {
   const [muted, setMuted] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [followCamera, setFollowCamera] = useState(false);
+  const [controlsOpen, setControlsOpen] = useState(false);
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    if (typeof window === 'undefined') return 'light';
+    try {
+      return window.localStorage.getItem('campus_quest_theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      window.localStorage.setItem('campus_quest_theme', theme);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    soundEngine.playSfx('click');
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
 
   const joystickRef = useRef<JoystickInput>({ active: false, x: 0, y: 0 });
+  const controlsFrameRef = useRef<HTMLDivElement | null>(null);
   const submitAnswerRef = useRef<
     ((option: OptionLetter, responseTimeMsOverride?: number) => void) | null
   >(null);
@@ -231,6 +272,24 @@ export default function App() {
       window.removeEventListener('contextmenu', onContextMenu, { capture: true });
     };
   }, [campusMode, fullscreenSupported, phase, toggleFollowCamera, toggleFullscreen, toggleMute]);
+
+  useEffect(() => {
+    if (!controlsOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (controlsFrameRef.current && !controlsFrameRef.current.contains(e.target as Node)) {
+        setControlsOpen(false);
+      }
+    };
+    const onEscape = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setControlsOpen(false);
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    window.addEventListener('keydown', onEscape);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      window.removeEventListener('keydown', onEscape);
+    };
+  }, [controlsOpen]);
 
   const handleModelsLoaded = useCallback(() => {
     setModelsLoaded(true);
@@ -401,7 +460,7 @@ export default function App() {
 
   const handleQuestComplete = useCallback(
     (questResult: QuestResult) => {
-      soundEngine.playSfx('complete');
+      soundEngine.playSfx('click');
       soundEngine.softenMusic();
       const account = activeAccount;
       const mergedResult: QuestResult = {
@@ -416,17 +475,36 @@ export default function App() {
         preScorePercentOverride: account?.preScorePercent,
         preAnsweredCountOverride: account?.preAnsweredCount ?? 20,
       };
-      setResult(mergedResult);
+      setPendingPostResult(mergedResult);
+      setPhase('part4_survey');
+    },
+    [activeAccount, preAnswers, preDurationMs]
+  );
+
+  const handlePart4SurveyComplete = useCallback(
+    (surveyResponses: Part4SurveyAnswer[], surveyDurationMs: number) => {
+      if (!pendingPostResult) return;
+      soundEngine.playSfx('complete');
+      soundEngine.softenMusic();
+      const finalResult: QuestResult = {
+        ...pendingPostResult,
+        surveyResponses,
+        surveyDurationMs,
+      };
+      const account = activeAccount;
+      setPendingPostResult(null);
+      setResult(finalResult);
       setPhase('complete');
       if (account) {
-        void persistPostResult(mergedResult, account);
+        void persistPostResult(finalResult, account);
       }
     },
-    [activeAccount, persistPostResult, preAnswers, preDurationMs]
+    [activeAccount, pendingPostResult, persistPostResult]
   );
 
   const resetToLanding = useCallback(() => {
     soundEngine.playSfx('click');
+    setPendingPostResult(null);
     setResult(null);
     setPreResult(null);
     setActiveAccount(null);
@@ -455,7 +533,7 @@ export default function App() {
     <ErrorBoundary>
       <div
         onContextMenu={(e) => e.preventDefault()}
-        className="relative w-screen h-screen overflow-hidden bg-[#c2daef] select-none"
+        className="relative w-screen h-screen overflow-hidden bg-[#c2daef] dark:bg-[#07112a] select-none"
       >
         {/* Unobstructed 3D Campus & Room Viewport */}
         <CampusCanvas
@@ -480,70 +558,176 @@ export default function App() {
           onQuestComplete={handleQuestComplete}
         />
 
-        {/* Top-Right Global Controls (Camera Toggle, Admin, Audio, Fullscreen) */}
-        <div className="fixed right-3 top-3 sm:right-4 sm:top-4 z-30 flex items-center gap-1.5 sm:gap-2">
-          {isPlayingPhase && campusMode !== 'seated_first_person' && (
+        {/* Single Hidable Global Controls Frame (Theme, Sound, Camera, Fullscreen, Admin) */}
+        <div
+          ref={controlsFrameRef}
+          className="fixed right-3 top-3 sm:right-4 sm:top-4 z-30 flex flex-col items-end"
+        >
+          {!controlsOpen ? (
             <button
               type="button"
-              onClick={toggleFollowCamera}
-              aria-pressed={followCamera}
-              title={
-                followCamera
-                  ? 'Camera follows player facing: ON (C)'
-                  : 'Camera follows player facing: OFF (C)'
-              }
-              aria-label={
-                followCamera ? 'Follow facing camera on' : 'Follow facing camera off'
-              }
-              className={`h-10 px-2.5 sm:px-3.5 flex items-center gap-1.5 rounded-xl border shadow-sm text-xs font-semibold transition-colors whitespace-nowrap ${
-                followCamera
-                  ? 'bg-blue-600 border-blue-600 text-white hover:bg-blue-700'
-                  : 'bg-white/95 border-slate-200 text-slate-700 hover:bg-slate-50'
-              }`}
+              onClick={() => {
+                soundEngine.playSfx('click');
+                setControlsOpen(true);
+              }}
+              aria-expanded={false}
+              aria-label="Show screen controls (theme, sound, camera, fullscreen, admin)"
+              title="Show controls"
+              className="h-10 px-3 flex items-center gap-2 rounded-xl hud-obsidian text-xs font-semibold text-slate-800 dark:text-white/95 hover:text-slate-950 dark:hover:text-white hover:bg-white dark:hover:bg-[#162856] transition-all whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6D28D9] dark:focus-visible:ring-violet-400"
             >
-              {followCamera ? (
-                <Camera className="w-4 h-4 shrink-0" />
-              ) : (
-                <VideoOff className="w-4 h-4 shrink-0" />
-              )}
-              <span className="hidden sm:inline">
-                {followCamera ? 'Cam: On' : 'Cam: Off'}
-              </span>
+              <SlidersHorizontal className="w-4 h-4 text-[#6D28D9] dark:text-violet-300 shrink-0" />
+              <span className="hidden sm:inline">Controls</span>
+              <ChevronDown className="w-3.5 h-3.5 text-slate-500 dark:text-slate-300 shrink-0" />
             </button>
-          )}
+          ) : (
+            <div className="w-[216px] rounded-2xl hud-obsidian p-2.5 text-slate-900 dark:text-slate-100 animate-deck-reveal">
+              <div className="flex items-center justify-between gap-2 px-1 pb-2 mb-1.5 border-b border-slate-200/80 dark:border-[#2A4078]">
+                <div className="flex items-center gap-1.5 text-[11px] font-bold tracking-wide text-slate-600 dark:text-slate-300">
+                  <SlidersHorizontal className="w-3.5 h-3.5 text-[#6D28D9] dark:text-violet-300 shrink-0" />
+                  <span>Quick Controls</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    soundEngine.playSfx('click');
+                    setControlsOpen(false);
+                  }}
+                  aria-expanded={true}
+                  aria-label="Hide controls"
+                  title="Hide controls"
+                  className="h-6 px-1.5 flex items-center gap-1 rounded-lg bg-slate-100 dark:bg-[#162856] text-[11px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-[#223972] hover:text-slate-950 dark:hover:text-white transition-colors"
+                >
+                  <span>Hide</span>
+                  <ChevronUp className="w-3.5 h-3.5 shrink-0" />
+                </button>
+              </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              soundEngine.playSfx('click');
-              setAdminOpen(true);
-            }}
-            className="h-10 px-2.5 sm:px-3.5 flex items-center gap-1.5 rounded-xl bg-white/95 border border-slate-200 shadow-sm text-xs font-semibold text-slate-800 hover:bg-slate-50 transition-colors"
-          >
-            <ShieldCheck className="w-4 h-4 text-blue-600 shrink-0" />
-            <span>Admin</span>
-          </button>
+              <div className="flex flex-col gap-1.5">
+                <button
+                  type="button"
+                  onClick={toggleTheme}
+                  aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+                  className="w-full h-9 px-2.5 flex items-center justify-between gap-2 rounded-xl bg-[#F4F6FB] dark:bg-[#162856] border border-slate-200/80 dark:border-[#2A4078] text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#1E346E] transition-colors"
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    {theme === 'dark' ? (
+                      <Moon className="w-4 h-4 text-violet-300 shrink-0" />
+                    ) : (
+                      <Sun className="w-4 h-4 text-amber-500 shrink-0" />
+                    )}
+                    <span>Theme</span>
+                  </span>
+                  <span className="text-[11px] font-bold text-[#6D28D9] dark:text-violet-300">
+                    {theme === 'dark' ? 'Dark' : 'Light'}
+                  </span>
+                </button>
 
-          <button
-            type="button"
-            onClick={toggleMute}
-            title={muted ? 'Unmute audio (M)' : 'Mute audio (M)'}
-            aria-label={muted ? 'Unmute audio' : 'Mute audio'}
-            className="h-10 w-10 flex items-center justify-center rounded-xl bg-white/95 border border-slate-200 shadow-sm text-slate-700 hover:bg-slate-50 transition-colors"
-          >
-            {muted ? <VolumeX className="w-4 h-4" /> : <Volume2 className="w-4 h-4" />}
-          </button>
+                <button
+                  type="button"
+                  onClick={toggleMute}
+                  title={muted ? 'Unmute audio (M)' : 'Mute audio (M)'}
+                  aria-label={muted ? 'Unmute audio' : 'Mute audio'}
+                  className="w-full h-9 px-2.5 flex items-center justify-between gap-2 rounded-xl bg-[#F4F6FB] dark:bg-[#162856] border border-slate-200/80 dark:border-[#2A4078] text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#1E346E] transition-colors"
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    {muted ? (
+                      <VolumeX className="w-4 h-4 text-rose-500 dark:text-rose-400 shrink-0" />
+                    ) : (
+                      <Volume2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                    )}
+                    <span>Sound</span>
+                  </span>
+                  <span
+                    className={`text-[11px] font-bold ${
+                      muted
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : 'text-emerald-700 dark:text-emerald-300'
+                    }`}
+                  >
+                    {muted ? 'Muted' : 'On'}
+                  </span>
+                </button>
 
-          {fullscreenSupported && (
-            <button
-              type="button"
-              onClick={toggleFullscreen}
-              title={isFullscreen ? 'Exit fullscreen (F)' : 'Enter fullscreen (F)'}
-              aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
-              className="h-10 w-10 flex items-center justify-center rounded-xl bg-white/95 border border-slate-200 shadow-sm text-slate-700 hover:bg-slate-50 transition-colors"
-            >
-              {isFullscreen ? <Minimize2 className="w-4 h-4" /> : <Maximize2 className="w-4 h-4" />}
-            </button>
+                {isPlayingPhase && campusMode !== 'seated_first_person' && (
+                  <button
+                    type="button"
+                    onClick={toggleFollowCamera}
+                    aria-pressed={followCamera}
+                    title={
+                      followCamera
+                        ? 'Camera follows player facing: ON (C)'
+                        : 'Camera follows player facing: OFF (C)'
+                    }
+                    aria-label={
+                      followCamera ? 'Follow facing camera on' : 'Follow facing camera off'
+                    }
+                    className={`w-full h-9 px-2.5 flex items-center justify-between gap-2 rounded-xl border text-xs font-semibold transition-colors ${
+                      followCamera
+                        ? 'bg-[#6D28D9] border-violet-500 text-white hover:bg-[#5B21B6]'
+                        : 'bg-[#F4F6FB] dark:bg-[#162856] border-slate-200/80 dark:border-[#2A4078] text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#1E346E]'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      {followCamera ? (
+                        <Camera className="w-4 h-4 shrink-0" />
+                      ) : (
+                        <VideoOff className="w-4 h-4 text-slate-500 dark:text-slate-300 shrink-0" />
+                      )}
+                      <span>Camera</span>
+                    </span>
+                    <span
+                      className={`text-[11px] font-bold ${
+                        followCamera
+                          ? 'text-white/90'
+                          : 'text-slate-500 dark:text-slate-300'
+                      }`}
+                    >
+                      {followCamera ? 'Follow' : 'Free'}
+                    </span>
+                  </button>
+                )}
+
+                {fullscreenSupported && (
+                  <button
+                    type="button"
+                    onClick={toggleFullscreen}
+                    title={isFullscreen ? 'Exit fullscreen (F)' : 'Enter fullscreen (F)'}
+                    aria-label={isFullscreen ? 'Exit fullscreen' : 'Enter fullscreen'}
+                    className="w-full h-9 px-2.5 flex items-center justify-between gap-2 rounded-xl bg-[#F4F6FB] dark:bg-[#162856] border border-slate-200/80 dark:border-[#2A4078] text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#1E346E] transition-colors"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      {isFullscreen ? (
+                        <Minimize2 className="w-4 h-4 text-[#6D28D9] dark:text-violet-300 shrink-0" />
+                      ) : (
+                        <Maximize2 className="w-4 h-4 text-slate-600 dark:text-slate-300 shrink-0" />
+                      )}
+                      <span>Screen</span>
+                    </span>
+                    <span className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                      {isFullscreen ? 'Exit' : 'Full'}
+                    </span>
+                  </button>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    soundEngine.playSfx('click');
+                    setControlsOpen(false);
+                    setAdminOpen(true);
+                  }}
+                  className="w-full h-9 px-2.5 flex items-center justify-between gap-2 rounded-xl bg-[#F4F6FB] dark:bg-[#162856] border border-slate-200/80 dark:border-[#2A4078] text-xs font-semibold text-slate-800 dark:text-slate-100 hover:bg-slate-100 dark:hover:bg-[#1E346E] transition-colors"
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <ShieldCheck className="w-4 h-4 text-[#6D28D9] dark:text-violet-300 shrink-0" />
+                    <span>Admin</span>
+                  </span>
+                  <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                    Open
+                  </span>
+                </button>
+              </div>
+            </div>
           )}
         </div>
 
@@ -557,6 +741,7 @@ export default function App() {
             selectedAvatar={selectedAvatar}
             initialData={demographics}
             onAvatarChange={handleAvatarChange}
+            onListAccounts={listParticipantAccounts}
             onLookupAccount={lookupParticipantAccount}
             onSubmitPreRegistration={handleDemographicsSubmit}
             onResumePostAccount={handleResumePostAccount}
@@ -632,6 +817,15 @@ export default function App() {
               />
             )}
           </>
+        )}
+
+        {/* Phase 4: Part IV Survey Questionnaire (20 Likert Items across CE, RO, AC, AE) */}
+        {phase === 'part4_survey' && pendingPostResult && (
+          <Part4SurveyOverlay
+            participantName={pendingPostResult.demographics.name || 'Participant'}
+            participantCode={pendingPostResult.participant}
+            onComplete={handlePart4SurveyComplete}
+          />
         )}
 
         {/* Phase 5: End-Player Completion Summary (No Download / Copy Controls) */}

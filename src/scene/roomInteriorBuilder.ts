@@ -31,28 +31,57 @@ const AREA_THEMES: Record<RoomId, AreaVisualTheme> = {
   },
 };
 
+function fitCanvasFontSize(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  weight: number,
+  startSize: number,
+  minSize: number
+): number {
+  let size = startSize;
+  while (size > minSize) {
+    ctx.font = `${weight} ${size}px "Plus Jakarta Sans", system-ui, sans-serif`;
+    if (ctx.measureText(text).width <= maxWidth) {
+      return size;
+    }
+    size -= 2;
+  }
+  ctx.font = `${weight} ${minSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
+  return minSize;
+}
+
 function createSignCanvas(
   text: string,
   bgColor: string,
   borderColor: string
 ): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 104;
-  const ctx = canvas.getContext('2d')!;
+  const height = 144;
+  const baseFontSize = 42;
+  const horizontalPad = 112;
 
+  const measureCtx = canvas.getContext('2d')!;
+  measureCtx.font = `700 ${baseFontSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
+  const textWidth = measureCtx.measureText(text).width;
+
+  canvas.width = Math.max(680, Math.min(1680, Math.ceil(textWidth + horizontalPad)));
+  canvas.height = height;
+
+  const ctx = canvas.getContext('2d')!;
   ctx.fillStyle = bgColor;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
   ctx.strokeStyle = borderColor;
-  ctx.lineWidth = 4;
-  ctx.strokeRect(4, 4, canvas.width - 8, canvas.height - 8);
+  ctx.lineWidth = 5;
+  ctx.strokeRect(5, 5, canvas.width - 10, canvas.height - 10);
 
+  const fittedSize = fitCanvasFontSize(ctx, text, canvas.width - 72, 700, baseFontSize, 22);
   ctx.fillStyle = '#f8fafc';
-  ctx.font = '700 30px "Plus Jakarta Sans", system-ui, sans-serif';
+  ctx.font = `700 ${fittedSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(text, canvas.width / 2, canvas.height / 2 + 1);
+  ctx.fillText(text, canvas.width / 2, canvas.height / 2 + 1, canvas.width - 64);
   return canvas;
 }
 
@@ -527,30 +556,32 @@ function createExitSignTexture(
 
 function createAreaBannerTexture(label: string, tagline: string, accentHex: number): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
-  canvas.width = 512;
-  canvas.height = 128;
+  canvas.width = 1024;
+  canvas.height = 256;
   const ctx = canvas.getContext('2d')!;
   const hex = `#${accentHex.toString(16).padStart(6, '0')}`;
 
   ctx.fillStyle = '#0f172a';
-  ctx.fillRect(0, 0, 512, 128);
+  ctx.fillRect(0, 0, 1024, 256);
 
   ctx.fillStyle = hex;
-  ctx.fillRect(0, 0, 14, 128);
-  ctx.fillRect(498, 0, 14, 128);
+  ctx.fillRect(0, 0, 28, 256);
+  ctx.fillRect(996, 0, 28, 256);
 
   ctx.strokeStyle = hex;
-  ctx.lineWidth = 3;
-  ctx.strokeRect(8, 8, 496, 112);
+  ctx.lineWidth = 6;
+  ctx.strokeRect(16, 16, 992, 224);
 
+  const labelSize = fitCanvasFontSize(ctx, label, 900, 800, 52, 32);
   ctx.fillStyle = '#f8fafc';
-  ctx.font = '800 28px "Plus Jakarta Sans", system-ui, sans-serif';
+  ctx.font = `800 ${labelSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
   ctx.textAlign = 'center';
-  ctx.fillText(label, 256, 54);
+  ctx.fillText(label, 512, 108, 900);
 
+  const taglineSize = fitCanvasFontSize(ctx, tagline, 900, 600, 34, 22);
   ctx.fillStyle = '#cbd5e1';
-  ctx.font = '600 18px "Plus Jakarta Sans", system-ui, sans-serif';
-  ctx.fillText(tagline, 256, 92);
+  ctx.font = `600 ${taglineSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
+  ctx.fillText(tagline, 512, 182, 900);
 
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
@@ -1707,7 +1738,12 @@ export function buildRoomInteriorGroup(maxAnisotropy: number): RoomInterior {
   const roomHeaderSprite = new THREE.Sprite(
     new THREE.SpriteMaterial({ map: signTex, depthTest: false, transparent: true })
   );
-  roomHeaderSprite.scale.set(5.2, 1.06, 1);
+  const initialHeaderHeight = 0.88;
+  roomHeaderSprite.scale.set(
+    Math.min(9.4, (signCanvas.width / signCanvas.height) * initialHeaderHeight),
+    initialHeaderHeight,
+    1
+  );
   roomHeaderSprite.position.set(0, 3.55, -6.08);
   group.add(roomHeaderSprite);
 
@@ -1733,12 +1769,14 @@ export function buildRoomInteriorGroup(maxAnisotropy: number): RoomInterior {
     const mat = roomHeaderSprite.material as THREE.SpriteMaterial;
     if (mat.map) mat.map.dispose();
     const borderHex = `#${accentHex.toString(16).padStart(6, '0')}`;
-    const nextTex = new THREE.CanvasTexture(
-      createSignCanvas(title, 'rgba(15, 23, 42, 0.88)', borderHex)
-    );
+    const nextCanvas = createSignCanvas(title, 'rgba(15, 23, 42, 0.88)', borderHex);
+    const nextTex = new THREE.CanvasTexture(nextCanvas);
     nextTex.colorSpace = THREE.SRGBColorSpace;
     mat.map = nextTex;
     mat.needsUpdate = true;
+    const headerHeight = 0.88;
+    const headerWidth = Math.min(9.4, (nextCanvas.width / nextCanvas.height) * headerHeight);
+    roomHeaderSprite.scale.set(headerWidth, headerHeight, 1);
 
     const theme = roomId ? AREA_THEMES[roomId] : undefined;
     const bannerAccent = theme?.accentHex ?? accentHex;

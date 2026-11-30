@@ -32,7 +32,8 @@ service cloud.firestore {
         && request.auth.token.email_verified == true
         && request.auth.token.email.lower() in [
           'boringassworld@gmail.com',
-          'emmanuelroberttenorio@gmail.com'
+          'emmanuelroberttenorio@gmail.com',
+          'tenoriovenusirish@gmail.com'
         ];
     }
 
@@ -134,10 +135,12 @@ service cloud.firestore {
           'character',
           'durationMs',
           'preDurationMs',
+          'surveyDurationMs',
           'totalAnswered',
           'roomOrder',
           'preAnswers',
           'answers',
+          'surveyResponses',
           'distance',
           'moveTimeMs',
           'events',
@@ -158,12 +161,14 @@ service cloud.firestore {
         && (data.character == 'female' || data.character == 'male')
         && data.durationMs is number && data.durationMs >= 0 && data.durationMs <= 7200000
         && (!('preDurationMs' in data) || (data.preDurationMs is number && data.preDurationMs >= 0 && data.preDurationMs <= 7200000))
+        && (!('surveyDurationMs' in data) || (data.surveyDurationMs is number && data.surveyDurationMs >= 0 && data.surveyDurationMs <= 7200000))
         && data.totalAnswered is number && data.totalAnswered >= 0 && data.totalAnswered <= 20
         && data.roomOrder is list && data.roomOrder.size() <= 4
         && (data.roomOrder.size() == 0 || data.roomOrder[0] is string)
         && (!('preAnswers' in data) || (data.preAnswers is list && data.preAnswers.size() >= 1 && data.preAnswers.size() <= 20 && data.preAnswers[0] is map))
         && data.answers is list && data.answers.size() <= 20
         && (data.answers.size() == 0 || data.answers[0] is map)
+        && (!('surveyResponses' in data) || (data.surveyResponses is list && data.surveyResponses.size() <= 20 && (data.surveyResponses.size() == 0 || data.surveyResponses[0] is map)))
         && (!('distance' in data) || (data.distance is number && data.distance >= 0 && data.distance <= 50000))
         && data.moveTimeMs is number && data.moveTimeMs >= 0 && data.moveTimeMs <= 7200000
         && data.events is list && data.events.size() <= 500
@@ -197,10 +202,15 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 5. Participant Accounts (direct SHA-256 key lookup + atomic Pre/Post lifecycle; Admin list & edit; NO delete)
+    // 5. Participant Accounts (direct SHA-256 key lookup + query-bounded Post-Sim directory list; atomic Pre/Post lifecycle; NO delete)
     match /participantAccounts/{accountKey} {
       allow get: if isValidId(accountKey) && isValidAccountKey(accountKey);
-      allow list: if isVerifiedAdminEmail();
+      allow list: if isVerifiedAdminEmail()
+        || (
+          request.query.limit != null
+          && request.query.limit <= 1000
+          && resource.data.preAnsweredCount == 20
+        );
 
       allow create: if isValidId(accountKey)
         && isValidAccountKey(accountKey)
@@ -225,7 +235,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Stage 2: Atomic Post-Simulation completion update
+          // Stage 2: Atomic Post-Simulation + Part IV Survey completion update
           (
             existing().postCompleted == false
             && incoming().diff(existing()).affectedKeys().hasOnly(['postCompleted', 'character', 'updatedAt'])
@@ -257,6 +267,8 @@ service cloud.firestore {
         && ('stageStatus' in incoming())
         && incoming().stageStatus == 'pre_completed'
         && !('distance' in incoming())
+        && !('surveyResponses' in incoming())
+        && !('surveyDurationMs' in incoming())
         && ('preAnswers' in incoming())
         && incoming().preAnswers.size() == 20
         && ('preDurationMs' in incoming())
@@ -280,7 +292,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Stage 2: Atomic Post-Simulation completion update
+          // Stage 2: Atomic Post-Simulation + Part IV Survey completion update
           (
             ('stageStatus' in existing())
             && existing().stageStatus == 'pre_completed'
@@ -291,9 +303,11 @@ service cloud.firestore {
               'stageStatus',
               'character',
               'durationMs',
+              'surveyDurationMs',
               'totalAnswered',
               'roomOrder',
               'answers',
+              'surveyResponses',
               'moveTimeMs',
               'events',
               'samples',
@@ -302,6 +316,9 @@ service cloud.firestore {
             && (!('preAnswers' in existing()) || ('preAnswers' in incoming() && incoming().preAnswers == existing().preAnswers))
             && incoming().totalAnswered == 20
             && incoming().answers.size() == 20
+            && ('surveyDurationMs' in incoming())
+            && ('surveyResponses' in incoming())
+            && incoming().surveyResponses.size() == 20
             && incoming().roomOrder.size() >= 1
             && incoming().demographics == existing().demographics
             && incoming().archiveStatus == existing().archiveStatus
@@ -320,6 +337,7 @@ service cloud.firestore {
               'character',
               'preAnswers',
               'answers',
+              'surveyResponses',
               'archiveStatus',
               'adminNotes',
               'editedBy',
@@ -327,6 +345,8 @@ service cloud.firestore {
             ])
             && (!('stageStatus' in existing()) || ('stageStatus' in incoming() && incoming().stageStatus == existing().stageStatus))
             && (!('preAnswers' in existing()) || ('preAnswers' in incoming() && incoming().preAnswers.size() == existing().preAnswers.size()))
+            && (!('surveyDurationMs' in existing()) || ('surveyDurationMs' in incoming() && incoming().surveyDurationMs == existing().surveyDurationMs))
+            && (!('surveyResponses' in existing()) || ('surveyResponses' in incoming() && incoming().surveyResponses.size() == existing().surveyResponses.size()))
             && incoming().durationMs == existing().durationMs
             && incoming().totalAnswered == existing().totalAnswered
             && incoming().roomOrder == existing().roomOrder

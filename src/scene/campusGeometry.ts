@@ -75,8 +75,8 @@ function createSignCanvas(
   borderColor: string
 ): HTMLCanvasElement {
   const canvas = document.createElement('canvas');
-  canvas.width = 460;
-  canvas.height = 96;
+  canvas.width = 512;
+  canvas.height = 104;
   const ctx = canvas.getContext('2d')!;
 
   ctx.fillStyle = bgColor;
@@ -86,11 +86,19 @@ function createSignCanvas(
   ctx.lineWidth = 4;
   ctx.strokeRect(4, 4, canvas.width - 8, canvas.height - 8);
 
+  let fontSize = 34;
+  const maxWidth = canvas.width - 48;
+  while (fontSize > 20) {
+    ctx.font = `700 ${fontSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
+    if (ctx.measureText(text).width <= maxWidth) break;
+    fontSize -= 2;
+  }
+
   ctx.fillStyle = '#f8fafc';
-  ctx.font = '700 32px "Plus Jakarta Sans", system-ui, sans-serif';
+  ctx.font = `700 ${fontSize}px "Plus Jakarta Sans", system-ui, sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
-  ctx.fillText(text, canvas.width / 2, canvas.height / 2 + 1);
+  ctx.fillText(text, canvas.width / 2, canvas.height / 2 + 1, maxWidth);
   return canvas;
 }
 

@@ -18,6 +18,12 @@ import {
   X,
 } from 'lucide-react';
 import {
+  calculatePart4Mean,
+  LIKERT_LABELS,
+  LIKERT_SCALE_OPTIONS,
+  PART4_SURVEY_QUESTIONS,
+} from '../data/part4Survey';
+import {
   calculatePostScorePercent,
   calculatePreScorePercent,
   CAMPUS_ROOMS,
@@ -39,7 +45,9 @@ import {
   COURSE_SECTIONS,
   formatGenderDisplay,
   GenderOption,
+  LikertScore,
   OptionLetter,
+  Part4SurveyAnswer,
   PreSimulationAnswer,
   QuestArchiveRecord,
   QuestionnaireAnswer,
@@ -107,6 +115,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [draftNotes, setDraftNotes] = useState('');
   const [draftPreAnswers, setDraftPreAnswers] = useState<PreSimulationAnswer[]>([]);
   const [draftAnswers, setDraftAnswers] = useState<QuestionnaireAnswer[]>([]);
+  const [draftSurveyResponses, setDraftSurveyResponses] = useState<Part4SurveyAnswer[]>([]);
 
   const preQuestionLookup = useMemo(() => {
     const map = new Map<string, Record<OptionLetter, string>>();
@@ -122,6 +131,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       room.questions.forEach((q) => {
         map.set(q.id, q.options);
       });
+    });
+    return map;
+  }, []);
+
+  const surveyQuestionLookup = useMemo(() => {
+    const map = new Map<string, string>();
+    PART4_SURVEY_QUESTIONS.forEach((q) => {
+      map.set(q.id, q.statement);
     });
     return map;
   }, []);
@@ -197,6 +214,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setDraftNotes(selectedRecord.adminNotes);
     setDraftPreAnswers(selectedRecord.preAnswers.map((a) => ({ ...a })));
     setDraftAnswers(selectedRecord.answers.map((a) => ({ ...a })));
+    setDraftSurveyResponses(selectedRecord.surveyResponses?.map((s) => ({ ...s })) ?? []);
     setEditError(null);
   }, [selectedRecord]);
 
@@ -287,6 +305,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           character: selectedRecord.character,
           preAnswers: selectedRecord.preAnswers,
           answers: selectedRecord.answers,
+          surveyResponses: selectedRecord.surveyResponses,
           archiveStatus: nextStatus,
           adminNotes: selectedRecord.adminNotes,
         },
@@ -342,6 +361,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           character: draftCharacter,
           preAnswers: draftPreAnswers,
           answers: draftAnswers,
+          surveyResponses: draftSurveyResponses,
           archiveStatus: draftStatus,
           adminNotes: draftNotes.trim().slice(0, 1000),
           accountKey: selectedRecord.accountKey,
@@ -370,12 +390,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/75 p-3 sm:p-5">
-      <div className="w-full max-w-6xl h-[calc(100vh-1.5rem)] sm:h-[calc(100vh-2.5rem)] flex flex-col rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden text-slate-900">
+    <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-3 sm:p-5">
+      <div className="w-full max-w-6xl h-[calc(100vh-1.5rem)] sm:h-[calc(100vh-2.5rem)] flex flex-col rounded-[24px] bg-white dark:bg-[#0D1B3E] shadow-2xl border border-slate-200/80 dark:border-[#2A4078] overflow-hidden text-slate-900 dark:text-slate-100 animate-deck-reveal">
         {/* Top Bar */}
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 bg-slate-900 px-5 py-3.5 text-white shrink-0">
+        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 dark:border-[#2A4078] bg-[#111318] dark:bg-[#081330] px-5 py-3.5 text-white shrink-0">
           <div className="flex items-center gap-3 min-w-0">
-            <div className="h-9 w-9 rounded-xl bg-blue-600 flex items-center justify-center shrink-0">
+            <div className="h-9 w-9 rounded-xl bg-[#6D28D9] flex items-center justify-center shrink-0">
               <ShieldCheck className="w-5 h-5 text-white" />
             </div>
             <div className="min-w-0">
@@ -383,12 +403,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <h2 className="font-display text-base sm:text-lg font-bold tracking-tight">
                   Admin Data Archive
                 </h2>
-                <span className="inline-flex items-center gap-1 rounded-md bg-amber-500/15 border border-amber-400/30 px-2 py-0.5 text-[10.5px] font-semibold text-amber-200">
-                  <Lock className="w-3 h-3" />
+                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-300">
+                  <Lock className="w-3 h-3 shrink-0" />
                   <span>No-Delete Policy</span>
                 </span>
               </div>
-              <p className="text-[11px] text-slate-300 truncate">
+              <p className="text-[11px] text-white/60 truncate">
                 {isAdmin && authUser?.email
                   ? `Signed in as ${authUser.email} · Archive, Edit & Export SVG`
                   : 'Authorized Researcher Access Only · Archive, Edit & SVG Export'}
@@ -406,7 +426,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     `campus-quest-cohort-${new Date().toISOString().slice(0, 10)}.svg`
                   )
                 }
-                className="flex items-center gap-1.5 rounded-lg bg-slate-800 border border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-100 hover:bg-slate-700 transition-colors whitespace-nowrap"
+                className="flex items-center gap-1.5 rounded-xl bg-white/10 border border-white/10 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/20 transition-colors whitespace-nowrap"
               >
                 <Download className="w-3.5 h-3.5" />
                 <span>Cohort SVG ({filteredRecords.length})</span>
@@ -417,7 +437,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 onClick={handleSignOut}
                 disabled={authBusy}
-                className="flex items-center gap-1.5 rounded-lg bg-slate-800 border border-slate-700 px-3 py-1.5 text-xs font-semibold text-slate-200 hover:bg-slate-700 transition-colors whitespace-nowrap"
+                className="flex items-center gap-1.5 rounded-xl bg-white/10 border border-white/10 px-3 py-1.5 text-xs font-semibold text-white/90 hover:bg-white/20 transition-colors whitespace-nowrap"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span>Sign Out</span>
@@ -427,7 +447,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               type="button"
               onClick={onClose}
               aria-label="Close Admin Dashboard"
-              className="h-8 w-8 flex items-center justify-center rounded-lg bg-slate-800 border border-slate-700 text-slate-200 hover:bg-slate-700 transition-colors"
+              className="h-8 w-8 flex items-center justify-center rounded-xl bg-white/10 border border-white/10 text-white/85 hover:bg-white/20 transition-colors"
             >
               <X className="w-4 h-4" />
             </button>
@@ -436,41 +456,41 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         {/* Auth Gate */}
         {!authReady ? (
-          <div className="flex-1 flex items-center justify-center p-8 text-slate-500 gap-2 text-sm">
-            <Loader2 className="w-4 h-4 animate-spin" />
+          <div className="flex-1 flex items-center justify-center p-8 text-slate-500 dark:text-slate-300 gap-2 text-sm">
+            <Loader2 className="w-4 h-4 animate-spin text-[#6D28D9] dark:text-violet-400" />
             <span>Checking administrator session…</span>
           </div>
         ) : !authUser ? (
-          <div className="flex-1 flex items-center justify-center p-6 bg-slate-50">
-            <div className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-sm p-6 text-center space-y-4">
-              <div className="mx-auto h-12 w-12 rounded-2xl bg-blue-50 border border-blue-200 flex items-center justify-center text-blue-700">
+          <div className="flex-1 flex items-center justify-center p-6 bg-[#F6F7FB] dark:bg-[#091534]">
+            <div className="w-full max-w-md rounded-[24px] bg-white dark:bg-[#0D1B3E] border border-slate-200/80 dark:border-[#2A4078] shadow-lg p-7 text-center space-y-4">
+              <div className="mx-auto h-12 w-12 rounded-2xl bg-violet-50 dark:bg-[#162856] flex items-center justify-center text-[#6D28D9] dark:text-violet-300">
                 <Lock className="w-6 h-6" />
               </div>
               <div className="space-y-1.5">
-                <h3 className="font-display text-xl font-bold text-slate-900">
+                <h3 className="font-display text-xl font-bold text-slate-950 dark:text-white">
                   Administrator Sign-In Required
                 </h3>
-                <p className="text-xs text-slate-600 leading-relaxed">
-                  Only the authorized researcher account can inspect archived sessions, edit participant records, or download SVG reports.
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Only the authorized researcher account can switch Pre/Post simulation mode, inspect archived sessions, edit records, or download SVG reports.
                 </p>
               </div>
               {authError && (
-                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-700 text-left space-y-2">
+                <div className="rounded-xl bg-rose-50 dark:bg-rose-950/50 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-200 text-left space-y-2">
                   <p className="font-semibold">{authError}</p>
                   {unauthorizedDomain && (
-                    <div className="rounded-md bg-white border border-rose-200 p-2.5 text-[11px] text-slate-700 space-y-1.5">
+                    <div className="rounded-lg bg-white dark:bg-[#162856] p-2.5 text-[11px] text-slate-700 dark:text-slate-200 space-y-1.5">
                       <p>
                         External hosting domains (like Vercel) must be allowlisted in{' '}
                         <strong>Firebase Console → Authentication → Settings → Authorized domains</strong>:
                       </p>
-                      <div className="flex items-center justify-between gap-2 rounded bg-slate-100 px-2 py-1">
-                        <code className="font-mono-tabular font-semibold text-slate-900 truncate">
+                      <div className="flex items-center justify-between gap-2 rounded bg-slate-100 dark:bg-[#0D1B3E] px-2 py-1">
+                        <code className="font-mono-tabular font-semibold text-slate-900 dark:text-white truncate">
                           {unauthorizedDomain}
                         </code>
                         <button
                           type="button"
                           onClick={handleCopyDomain}
-                          className="inline-flex items-center gap-1 rounded bg-white border border-slate-300 px-2 py-0.5 text-[10.5px] font-semibold text-slate-700 hover:bg-slate-50 shrink-0"
+                          className="inline-flex items-center gap-1 rounded bg-white dark:bg-[#253B73] border border-slate-300 dark:border-[#365196] px-2 py-0.5 text-[10.5px] font-semibold text-slate-700 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#2E488A] shrink-0"
                         >
                           {copiedDomain ? (
                             <Check className="w-3 h-3 text-emerald-600" />
@@ -488,7 +508,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 onClick={handleSignIn}
                 disabled={authBusy}
-                className="w-full flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-3 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60 transition-colors"
+                className="tactile-tile w-full min-h-[46px] flex items-center justify-center gap-2 rounded-2xl bg-[#6D28D9] border-b-[3px] border-[#4C1D95] px-4 py-3 text-sm font-semibold text-white hover:bg-[#5B21B6] disabled:opacity-60"
               >
                 {authBusy ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -500,18 +520,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           </div>
         ) : !isAdmin ? (
-          <div className="flex-1 flex items-center justify-center p-6 bg-slate-50">
-            <div className="w-full max-w-md rounded-2xl bg-white border border-rose-200 shadow-sm p-6 text-center space-y-4">
-              <h3 className="font-display text-lg font-bold text-slate-900">
+          <div className="flex-1 flex items-center justify-center p-6 bg-[#F6F7FB] dark:bg-[#091534]">
+            <div className="w-full max-w-md rounded-[24px] bg-white dark:bg-[#0D1B3E] border border-rose-200 dark:border-rose-500/40 shadow-sm p-6 text-center space-y-4">
+              <h3 className="font-display text-lg font-bold text-slate-900 dark:text-white">
                 Access Restricted
               </h3>
-              <p className="text-xs text-slate-600 leading-relaxed">
-                Signed in as <strong className="text-slate-900">{authUser.email}</strong>, which does not have administrator archive permissions.
+              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                Signed in as <strong className="text-slate-900 dark:text-white">{authUser.email}</strong>, which does not have administrator archive permissions.
               </p>
               <button
                 type="button"
                 onClick={handleSignOut}
-                className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                className="inline-flex items-center justify-center gap-2 rounded-xl border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#1C3268]"
               >
                 <LogOut className="w-3.5 h-3.5" />
                 <span>Switch Google Account</span>
@@ -520,19 +540,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         ) : (
           /* Main Admin Workspace */
-          <div className="flex-1 min-h-0 flex flex-col bg-slate-50">
+          <div className="flex-1 min-h-0 flex flex-col bg-[#F6F7FB] dark:bg-[#091534]">
             {/* Admin-Only Simulation Stage Mode Switcher */}
-            <div className="border-b border-slate-200 bg-white px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
+            <div className="border-b border-slate-200 dark:border-[#2A4078] bg-white dark:bg-[#0D1B3E] px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
               <div className="min-w-0">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span className="text-xs font-bold text-slate-900">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <span className="font-bold text-slate-950 dark:text-white">
                     Active Simulation Mode
                   </span>
+                  <span aria-hidden="true" className="text-slate-300 dark:text-slate-600">
+                    ·
+                  </span>
                   <span
-                    className={`rounded-md border px-2 py-0.5 text-[10.5px] font-semibold ${
+                    className={`font-semibold ${
                       activeStage === 'pre'
-                        ? 'bg-blue-50 border-blue-200 text-blue-700'
-                        : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                        ? 'text-[#6D28D9] dark:text-violet-300'
+                        : 'text-emerald-700 dark:text-emerald-300'
                     }`}
                   >
                     {activeStage === 'pre'
@@ -540,26 +563,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       : 'Post-Simulation (Part III)'}
                   </span>
                 </div>
-                <p className="text-[11px] text-slate-500 mt-0.5">
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
                   {activeStage === 'pre'
                     ? 'Landing page shows Pre-Simulation registration for new participants.'
                     : 'Landing page shows Post-Simulation registered-name sign in for returning participants.'}
                   {stageModeMeta?.updatedBy ? ` · Last updated by ${stageModeMeta.updatedBy}` : ''}
                 </p>
                 {stageError && (
-                  <p className="text-[11px] font-medium text-rose-600 mt-1">{stageError}</p>
+                  <p className="text-[11px] font-medium text-rose-600 dark:text-rose-400 mt-1">{stageError}</p>
                 )}
               </div>
 
-              <div className="flex items-center gap-1.5 rounded-xl bg-slate-100 border border-slate-200 p-1 shrink-0">
+              <div className="flex items-center gap-1 rounded-2xl bg-[#F2F4F8] dark:bg-[#162856] p-1 shrink-0">
                 <button
                   type="button"
                   disabled={switchingStage}
                   onClick={() => void handleStageSwitch('pre')}
-                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-60 ${
+                  className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all whitespace-nowrap disabled:opacity-60 ${
                     activeStage === 'pre'
-                      ? 'bg-blue-600 text-white shadow-sm'
-                      : 'text-slate-700 hover:bg-white/80'
+                      ? 'bg-[#6D28D9] text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-white/70 dark:hover:bg-[#223972]'
                   }`}
                 >
                   {switchingStage && activeStage !== 'pre' && (
@@ -571,10 +594,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   type="button"
                   disabled={switchingStage}
                   onClick={() => void handleStageSwitch('post')}
-                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-60 ${
+                  className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all whitespace-nowrap disabled:opacity-60 ${
                     activeStage === 'post'
-                      ? 'bg-emerald-600 text-white shadow-sm'
-                      : 'text-slate-700 hover:bg-white/80'
+                      ? 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-white/70 dark:hover:bg-[#223972]'
                   }`}
                 >
                   {switchingStage && activeStage !== 'post' && (
@@ -587,8 +610,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[320px_1fr]">
             {/* Left Sidebar: Archive Records List */}
-            <aside className="border-b lg:border-b-0 lg:border-r border-slate-200 bg-white flex flex-col min-h-0 max-h-72 lg:max-h-none">
-              <div className="p-3.5 border-b border-slate-200 space-y-2.5">
+            <aside className="border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-[#2A4078] bg-white dark:bg-[#0D1B3E] flex flex-col min-h-0 max-h-72 lg:max-h-none">
+              <div className="p-3.5 border-b border-slate-200 dark:border-[#2A4078] space-y-2.5">
                 <div className="relative">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
                   <input
@@ -596,11 +619,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     value={searchQuery}
                     onChange={(e) => setSearchQuery(e.target.value)}
                     placeholder="Search code, name, course & section…"
-                    className="w-full rounded-lg border border-slate-300 bg-slate-50 pl-9 pr-3 py-2 text-xs text-slate-900 placeholder:text-slate-400 focus:bg-white focus:border-blue-600 focus:outline-none"
+                    className="w-full rounded-xl border border-slate-200 dark:border-[#2A4078] bg-[#F6F7FB] dark:bg-[#162856] pl-9 pr-3 py-2 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-400 focus:bg-white dark:focus:bg-[#1C3268] focus:border-[#6D28D9] dark:focus:border-violet-400 focus:outline-none"
                   />
                 </div>
 
-                <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-100 border border-slate-200 text-[11px] font-semibold">
+                <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#162856] border border-slate-200 dark:border-[#2A4078] text-[11px] font-semibold">
                   {(
                     [
                       ['all', `All (${records.length})`],
@@ -614,8 +637,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       onClick={() => setStatusFilter(key)}
                       className={`rounded-md py-1.5 px-1 transition-colors whitespace-nowrap ${
                         statusFilter === key
-                          ? 'bg-white text-slate-900 shadow-sm'
-                          : 'text-slate-600 hover:text-slate-900'
+                          ? 'bg-white dark:bg-[#253B73] text-slate-900 dark:text-white shadow-sm'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
                       {label}
@@ -624,18 +647,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               </div>
 
-              <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+              <div className="flex-1 overflow-y-auto studio-scroll divide-y divide-slate-100 dark:divide-[#1E3368]">
                 {loadingRecords ? (
-                  <div className="p-6 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
+                  <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-300 flex items-center justify-center gap-2">
                     <Loader2 className="w-4 h-4 animate-spin" />
                     <span>Loading archived sessions…</span>
                   </div>
                 ) : recordsError ? (
-                  <div className="p-4 text-xs text-rose-700 bg-rose-50 m-3 rounded-lg border border-rose-200 break-words">
+                  <div className="p-4 text-xs text-rose-700 dark:text-rose-200 bg-rose-50 dark:bg-rose-950/50 m-3 rounded-lg border border-rose-200 dark:border-rose-500/40 break-words">
                     {recordsError}
                   </div>
                 ) : filteredRecords.length === 0 ? (
-                  <div className="p-6 text-center text-xs text-slate-500">
+                  <div className="p-6 text-center text-xs text-slate-500 dark:text-slate-400">
                     No session records match this filter.
                   </div>
                 ) : (
@@ -651,38 +674,44 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           setEditing(false);
                         }}
                         className={`w-full text-left px-4 py-3 transition-colors ${
-                          active ? 'bg-blue-50 border-l-4 border-l-blue-600' : 'hover:bg-slate-50'
+                          active
+                            ? 'bg-blue-50 dark:bg-[#162856] border-l-4 border-l-blue-600 dark:border-l-violet-400'
+                            : 'hover:bg-slate-50 dark:hover:bg-[#13234E]'
                         }`}
                       >
                         <div className="flex items-center justify-between gap-2 mb-1">
-                          <span className="font-mono-tabular text-xs font-bold text-blue-700">
+                          <span className="font-mono-tabular text-xs font-bold text-blue-700 dark:text-violet-300">
                             {rec.participant}
                           </span>
                           <div className="flex items-center gap-1">
                             {isPreOnly && (
-                              <span className="rounded px-1.5 py-0.5 text-[10px] font-bold uppercase bg-blue-100 text-blue-800">
+                              <span className="rounded px-1.5 py-0.5 text-[10px] font-bold uppercase bg-blue-100 text-blue-800 dark:bg-violet-500/20 dark:text-violet-200">
                                 Pre Only
                               </span>
                             )}
                             <span
                               className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
                                 rec.archiveStatus === 'archived'
-                                  ? 'bg-amber-100 text-amber-800'
-                                  : 'bg-emerald-100 text-emerald-800'
+                                  ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+                                  : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
                               }`}
                             >
                               {rec.archiveStatus}
                             </span>
                           </div>
                         </div>
-                        <p className="text-xs font-semibold text-slate-900 truncate">
+                        <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
                           {rec.demographics.name || 'Anonymous'} · {rec.demographics.section}
                         </p>
-                        <div className="flex items-center justify-between text-[11px] text-slate-500 mt-1">
+                        <div className="flex items-center justify-between text-[11px] text-slate-500 dark:text-slate-400 mt-1">
                           <span>
                             {isPreOnly
                               ? `Pre ${calculatePreScorePercent(rec.preAnswers)}% · Post Pending`
-                              : `${formatDuration(rec.durationMs)} · Pre ${calculatePreScorePercent(rec.preAnswers)}% · Post ${calculatePostScorePercent(rec.answers)}%`}
+                              : `${formatDuration(rec.durationMs)} · Pre ${calculatePreScorePercent(rec.preAnswers)}% · Post ${calculatePostScorePercent(rec.answers)}%${
+                                  (rec.surveyResponses?.length ?? 0) > 0
+                                    ? ` · IV ${calculatePart4Mean(rec.surveyResponses)?.toFixed(2)}`
+                                    : ''
+                                }`}
                           </span>
                           <span>{new Date(rec.createdAtMs).toLocaleDateString()}</span>
                         </div>
@@ -694,40 +723,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </aside>
 
             {/* Right Pane: Inspector, Edit Form & SVG Download */}
-            <main className="flex-1 overflow-y-auto p-4 sm:p-6">
+            <main className="flex-1 overflow-y-auto studio-scroll p-4 sm:p-6">
               {!selectedRecord ? (
-                <div className="h-full flex flex-col items-center justify-center text-center p-8 text-slate-500">
-                  <FileCode2 className="w-10 h-10 text-slate-300 mb-3" />
-                  <p className="text-sm font-semibold text-slate-700">No Participant Record Selected</p>
-                  <p className="text-xs text-slate-500 mt-1 max-w-sm">
+                <div className="h-full flex flex-col items-center justify-center text-center p-8 text-slate-500 dark:text-slate-400">
+                  <FileCode2 className="w-10 h-10 text-slate-300 dark:text-slate-600 mb-3" />
+                  <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">No Participant Record Selected</p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-sm">
                     Completed simulator sessions appear here automatically for archiving, editing, and SVG export.
                   </p>
                 </div>
               ) : (
                 <div className="space-y-5 max-w-4xl mx-auto">
                   {/* Action Header */}
-                  <div className="rounded-2xl bg-white border border-slate-200 p-4 sm:p-5 shadow-sm flex flex-wrap items-center justify-between gap-3">
+                  <div className="rounded-2xl bg-white dark:bg-[#0D1B3E] border border-slate-200 dark:border-[#2A4078] p-4 sm:p-5 shadow-sm flex flex-wrap items-center justify-between gap-3">
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-mono-tabular text-lg font-bold text-blue-700">
+                        <span className="font-mono-tabular text-lg font-bold text-blue-700 dark:text-violet-300">
                           {selectedRecord.participant}
                         </span>
                         {selectedRecord.stageStatus === 'pre_completed' && (
-                          <span className="rounded-md px-2 py-0.5 text-[11px] font-bold uppercase bg-blue-100 text-blue-800">
+                          <span className="rounded-md px-2 py-0.5 text-[11px] font-bold uppercase bg-blue-100 text-blue-800 dark:bg-violet-500/20 dark:text-violet-200">
                             Pre-Sim Only
                           </span>
                         )}
                         <span
                           className={`rounded-md px-2 py-0.5 text-[11px] font-bold uppercase ${
                             selectedRecord.archiveStatus === 'archived'
-                              ? 'bg-amber-100 text-amber-800'
-                              : 'bg-emerald-100 text-emerald-800'
+                              ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
+                              : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
                           }`}
                         >
                           {selectedRecord.archiveStatus}
                         </span>
                       </div>
-                      <p className="text-xs text-slate-500 mt-0.5">
+                      <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
                         Recorded {new Date(selectedRecord.createdAtMs).toLocaleString()}
                         {selectedRecord.editedBy ? ` · Last edited by ${selectedRecord.editedBy}` : ''}
                       </p>
@@ -738,16 +767,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         type="button"
                         onClick={handleToggleArchiveStatus}
                         disabled={savingEdit}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#1E346E] transition-colors whitespace-nowrap"
                       >
                         {selectedRecord.archiveStatus === 'active' ? (
                           <>
-                            <Archive className="w-3.5 h-3.5 text-amber-600" />
+                            <Archive className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400" />
                             <span>Archive</span>
                           </>
                         ) : (
                           <>
-                            <ArchiveRestore className="w-3.5 h-3.5 text-emerald-600" />
+                            <ArchiveRestore className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                             <span>Unarchive</span>
                           </>
                         )}
@@ -761,8 +790,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         }}
                         className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
                           editing
-                            ? 'border-slate-900 bg-slate-900 text-white'
-                            : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+                            ? 'border-slate-900 dark:border-violet-500 bg-slate-900 dark:bg-[#6D28D9] text-white'
+                            : 'border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] text-slate-700 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#1E346E]'
                         }`}
                       >
                         <Edit3 className="w-3.5 h-3.5" />
@@ -772,10 +801,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <button
                         type="button"
                         onClick={handleCopySvg}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50 transition-colors whitespace-nowrap"
+                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#1E346E] transition-colors whitespace-nowrap"
                       >
                         {copiedSvg ? (
-                          <Check className="w-3.5 h-3.5 text-emerald-600" />
+                          <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
                         ) : (
                           <Copy className="w-3.5 h-3.5" />
                         )}
@@ -799,13 +828,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
 
                   {saveFeedback && (
-                    <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-800">
+                    <div className="rounded-xl border border-emerald-200 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-950/50 px-4 py-2.5 text-xs font-semibold text-emerald-800 dark:text-emerald-200">
                       {saveFeedback}
                     </div>
                   )}
 
                   {editError && (
-                    <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-semibold text-rose-700">
+                    <div className="rounded-xl border border-rose-200 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/50 px-4 py-2.5 text-xs font-semibold text-rose-700 dark:text-rose-200">
                       {editError}
                     </div>
                   )}
@@ -814,20 +843,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {editing && (
                     <form
                       onSubmit={handleSaveEdit}
-                      className="rounded-2xl bg-white border border-blue-200 p-5 shadow-sm space-y-4"
+                      className="rounded-2xl bg-white dark:bg-[#0D1B3E] border border-blue-200 dark:border-[#2A4078] p-5 shadow-sm space-y-4"
                     >
                       <div className="flex items-center justify-between">
-                        <h3 className="text-sm font-bold text-slate-900">
+                        <h3 className="text-sm font-bold text-slate-900 dark:text-white">
                           Edit Archived Session Record
                         </h3>
-                        <span className="text-[11px] text-slate-500">
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
                           Deletion disabled by archive policy
                         </span>
                       </div>
 
                       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5">
                         <div>
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
                             Participant Name
                           </label>
                           <input
@@ -837,12 +866,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             required
                             onChange={(e) => setDraftName(e.target.value)}
                             placeholder="Enter participant name"
-                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-blue-600 focus:outline-none"
+                            className="w-full rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-blue-600 dark:focus:border-violet-400 focus:outline-none"
                           />
                         </div>
 
                         <div>
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
                             Age (7–99)
                           </label>
                           <input
@@ -851,18 +880,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             max={99}
                             value={draftAge}
                             onChange={(e) => setDraftAge(e.target.value)}
-                            className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs font-mono-tabular focus:border-blue-600 focus:outline-none"
+                            className="w-full rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-2 text-xs text-slate-900 dark:text-white font-mono-tabular focus:border-blue-600 dark:focus:border-violet-400 focus:outline-none"
                           />
                         </div>
 
                         <div>
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
                             Course &amp; Section
                           </label>
                           <select
                             value={draftSection}
                             onChange={(e) => setDraftSection(e.target.value)}
-                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-blue-600 focus:outline-none"
+                            className="w-full rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-blue-600 dark:focus:border-violet-400 focus:outline-none"
                           >
                             {draftSection &&
                               !COURSE_SECTIONS.includes(
@@ -879,7 +908,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </div>
 
                         <div>
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
                             Gender
                           </label>
                           <select
@@ -891,7 +920,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 setDraftCharacter(next);
                               }
                             }}
-                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-blue-600 focus:outline-none"
+                            className="w-full rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-blue-600 dark:focus:border-violet-400 focus:outline-none"
                           >
                             <option value="female">Female</option>
                             <option value="male">Male</option>
@@ -901,7 +930,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                         {draftGender === 'other' && (
                           <div>
-                            <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                            <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
                               Other Gender (Specify)
                             </label>
                             <input
@@ -910,19 +939,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               maxLength={60}
                               placeholder="Specify gender"
                               onChange={(e) => setDraftGenderOther(e.target.value)}
-                              className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-blue-600 focus:outline-none"
+                              className="w-full rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-blue-600 dark:focus:border-violet-400 focus:outline-none"
                             />
                           </div>
                         )}
 
                         <div>
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
                             3D Avatar Model
                           </label>
                           <select
                             value={draftCharacter}
                             onChange={(e) => setDraftCharacter(e.target.value as AvatarGender)}
-                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-blue-600 focus:outline-none"
+                            className="w-full rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-blue-600 dark:focus:border-violet-400 focus:outline-none"
                           >
                             <option value="female">Female Model</option>
                             <option value="male">Male Model</option>
@@ -930,13 +959,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </div>
 
                         <div>
-                          <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                          <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
                             Archive Status
                           </label>
                           <select
                             value={draftStatus}
                             onChange={(e) => setDraftStatus(e.target.value as ArchiveStatus)}
-                            className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs focus:border-blue-600 focus:outline-none"
+                            className="w-full rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-blue-600 dark:focus:border-violet-400 focus:outline-none"
                           >
                             <option value="active">Active</option>
                             <option value="archived">Archived</option>
@@ -945,7 +974,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </div>
 
                       <div>
-                        <label className="block text-[11px] font-semibold text-slate-600 mb-1">
+                        <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
                           Researcher / Admin Notes
                         </label>
                         <textarea
@@ -954,28 +983,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           value={draftNotes}
                           onChange={(e) => setDraftNotes(e.target.value)}
                           placeholder="Add notes for this archived record…"
-                          className="w-full rounded-lg border border-slate-300 px-3 py-2 text-xs focus:border-blue-600 focus:outline-none"
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-blue-600 dark:focus:border-violet-400 focus:outline-none"
                         />
                       </div>
 
                       {draftPreAnswers.length > 0 && (
                         <div>
-                          <p className="text-[11px] font-semibold text-slate-600 mb-2">
+                          <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-2">
                             Edit Pre-Simulation Answers ({draftPreAnswers.length})
                           </p>
-                          <div className="max-h-52 overflow-y-auto rounded-xl border border-slate-200 divide-y divide-slate-100">
+                          <div className="max-h-52 overflow-y-auto studio-scroll rounded-xl border border-slate-200 dark:border-[#2A4078] divide-y divide-slate-100 dark:divide-[#1E3368]">
                             {draftPreAnswers.map((ans, idx) => {
                               const opts = preQuestionLookup.get(ans.questionId);
                               return (
                                 <div
                                   key={ans.questionId}
-                                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 text-xs bg-slate-50/50"
+                                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 text-xs bg-slate-50/50 dark:bg-[#162856]"
                                 >
                                   <div className="min-w-0">
-                                    <span className="font-semibold text-slate-900">
+                                    <span className="font-semibold text-slate-900 dark:text-white">
                                       Q{ans.itemNumber} · {ans.areaTitle}
                                     </span>
-                                    <p className="text-[11px] text-slate-500 truncate">
+                                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                                       {ans.selectedText}
                                     </p>
                                   </div>
@@ -996,7 +1025,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         )
                                       );
                                     }}
-                                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-blue-700 shrink-0"
+                                    className="rounded-lg border border-slate-300 dark:border-[#365196] bg-white dark:bg-[#253B73] px-2.5 py-1.5 text-xs font-semibold text-blue-700 dark:text-violet-200 shrink-0"
                                   >
                                     {(['A', 'B', 'C', 'D'] as OptionLetter[]).map((opt) => (
                                       <option key={opt} value={opt}>
@@ -1013,22 +1042,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
                       {draftAnswers.length > 0 && (
                         <div>
-                          <p className="text-[11px] font-semibold text-slate-600 mb-2">
+                          <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-2">
                             Edit Post-Simulation Area Answers ({draftAnswers.length})
                           </p>
-                          <div className="max-h-56 overflow-y-auto rounded-xl border border-slate-200 divide-y divide-slate-100">
+                          <div className="max-h-56 overflow-y-auto studio-scroll rounded-xl border border-slate-200 dark:border-[#2A4078] divide-y divide-slate-100 dark:divide-[#1E3368]">
                             {draftAnswers.map((ans, idx) => {
                               const opts = questionLookup.get(ans.questionId);
                               return (
                                 <div
                                   key={ans.questionId}
-                                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 text-xs bg-slate-50/50"
+                                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 text-xs bg-slate-50/50 dark:bg-[#162856]"
                                 >
                                   <div className="min-w-0">
-                                    <span className="font-semibold text-slate-900">
+                                    <span className="font-semibold text-slate-900 dark:text-white">
                                       {ans.roomName} · {ans.patientName}
                                     </span>
-                                    <p className="text-[11px] text-slate-500 truncate">
+                                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
                                       {ans.selectedText}
                                     </p>
                                   </div>
@@ -1049,7 +1078,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                         )
                                       );
                                     }}
-                                    className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-blue-700 shrink-0"
+                                    className="rounded-lg border border-slate-300 dark:border-[#365196] bg-white dark:bg-[#253B73] px-2.5 py-1.5 text-xs font-semibold text-blue-700 dark:text-violet-200 shrink-0"
                                   >
                                     {(['A', 'B', 'C', 'D'] as OptionLetter[]).map((opt) => (
                                       <option key={opt} value={opt}>
@@ -1064,11 +1093,64 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </div>
                       )}
 
+                      {draftSurveyResponses.length > 0 && (
+                        <div>
+                          <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-2">
+                            Edit Part IV Survey Questionnaire Ratings ({draftSurveyResponses.length})
+                          </p>
+                          <div className="max-h-56 overflow-y-auto studio-scroll rounded-xl border border-slate-200 dark:border-[#2A4078] divide-y divide-slate-100 dark:divide-[#1E3368]">
+                            {draftSurveyResponses.map((item, idx) => {
+                              const statementText =
+                                surveyQuestionLookup.get(item.questionId) ?? item.sectionTitle;
+                              return (
+                                <div
+                                  key={item.questionId}
+                                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 text-xs bg-slate-50/50 dark:bg-[#162856]"
+                                >
+                                  <div className="min-w-0">
+                                    <span className="font-semibold text-slate-900 dark:text-white">
+                                      #{item.itemNumber} · {item.sectionId} ({item.sectionTitle})
+                                    </span>
+                                    <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                      {statementText}
+                                    </p>
+                                  </div>
+                                  <select
+                                    value={item.rating}
+                                    onChange={(e) => {
+                                      const rating = Number(e.target.value) as LikertScore;
+                                      setDraftSurveyResponses((prev) =>
+                                        prev.map((entry, i) =>
+                                          i === idx
+                                            ? {
+                                                ...entry,
+                                                rating,
+                                                ratingLabel: LIKERT_LABELS[rating],
+                                              }
+                                            : entry
+                                        )
+                                      );
+                                    }}
+                                    className="rounded-lg border border-slate-300 dark:border-[#365196] bg-white dark:bg-[#253B73] px-2.5 py-1.5 text-xs font-semibold text-[#6D28D9] dark:text-violet-200 shrink-0"
+                                  >
+                                    {LIKERT_SCALE_OPTIONS.map((opt) => (
+                                      <option key={opt.value} value={opt.value}>
+                                        {opt.value} — {opt.label}
+                                      </option>
+                                    ))}
+                                  </select>
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
                       <div className="flex justify-end gap-2">
                         <button
                           type="button"
                           onClick={() => setEditing(false)}
-                          className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                          className="rounded-xl border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1E346E]"
                         >
                           Cancel
                         </button>
@@ -1089,19 +1171,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   )}
 
                   {/* SVG Report Preview */}
-                  <div className="rounded-2xl bg-white border border-slate-200 p-4 shadow-sm space-y-3">
+                  <div className="rounded-2xl bg-white dark:bg-[#0D1B3E] border border-slate-200 dark:border-[#2A4078] p-4 shadow-sm space-y-3">
                     <div className="flex items-center justify-between">
-                      <h3 className="text-xs font-bold uppercase tracking-wide text-slate-600">
+                      <h3 className="text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">
                         Generated SVG Report Preview
                       </h3>
-                      <span className="text-[11px] text-slate-400">
+                      <span className="text-[11px] text-slate-400 dark:text-slate-400">
                         {formatGenderDisplay(selectedRecord.demographics.gender, selectedRecord.demographics.genderOther)} · Pre {calculatePreScorePercent(selectedRecord.preAnswers)}% ·{' '}
                         {selectedRecord.stageStatus === 'pre_completed'
                           ? 'Post Pending'
                           : `Post ${calculatePostScorePercent(selectedRecord.answers)}%`}
+                        {(selectedRecord.surveyResponses?.length ?? 0) > 0
+                          ? ` · Part IV ${calculatePart4Mean(selectedRecord.surveyResponses)!.toFixed(2)}/5`
+                          : ''}
                       </span>
                     </div>
-                    <div className="rounded-xl border border-slate-200 bg-slate-100 p-2 overflow-hidden">
+                    <div className="rounded-xl border border-slate-200 dark:border-[#2A4078] bg-slate-100 dark:bg-[#081330] p-2 overflow-hidden">
                       <img
                         src={selectedSvgDataUri}
                         alt={`SVG report preview for participant ${selectedRecord.participant}`}

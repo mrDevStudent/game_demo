@@ -1392,6 +1392,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
           currentPhase === 'pre_briefing' ||
           currentPhase === 'pre_complete' ||
           currentPhase === 'post_briefing' ||
+          currentPhase === 'part4_survey' ||
           currentPhase === 'complete';
         const isSimPlaying = currentPhase === 'pre_playing' || currentPhase === 'post_playing';
         const activeStage = getActiveStage(currentPhase);

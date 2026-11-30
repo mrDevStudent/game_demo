@@ -11,6 +11,7 @@ export type SimPhase =
   | 'pre_complete'
   | 'post_briefing'
   | 'post_playing'
+  | 'part4_survey'
   | 'complete';
 
 export type SubmissionStageStatus = 'pre_completed' | 'completed';
@@ -24,6 +25,10 @@ export type OptionLetter = 'A' | 'B' | 'C' | 'D';
 export type ArchiveStatus = 'active' | 'archived';
 
 export type CounselingAreaId = 'area1' | 'area2' | 'area3' | 'area4';
+
+export type Part4SectionId = 'CE' | 'RO' | 'AC' | 'AE';
+
+export type LikertScore = 1 | 2 | 3 | 4 | 5;
 
 export const COURSE_SECTIONS = [
   'BSP 31001',
@@ -77,6 +82,23 @@ export interface PreSimulationAnswer {
   selectedText: string;
   responseTimeMs: number;
   answeredAtMs: number;
+}
+
+export interface Part4SurveyQuestion {
+  id: string;
+  itemNumber: number;
+  sectionId: Part4SectionId;
+  sectionTitle: string;
+  statement: string;
+}
+
+export interface Part4SurveyAnswer {
+  questionId: string;
+  itemNumber: number;
+  sectionId: Part4SectionId;
+  sectionTitle: string;
+  rating: LikertScore;
+  ratingLabel: string;
 }
 
 export interface PatientQuestion {
@@ -206,12 +228,14 @@ export interface QuestResult {
   character: AvatarGender;
   durationMs: number;
   preDurationMs: number;
+  surveyDurationMs?: number;
   preScorePercentOverride?: number;
   preAnsweredCountOverride?: number;
   totalAnswered: number;
   roomOrder: RoomId[];
   preAnswers: PreSimulationAnswer[];
   answers: QuestionnaireAnswer[];
+  surveyResponses?: Part4SurveyAnswer[];
   moveTimeMs: number;
   events: TelemetryEvent[];
   samples: [number, number, number][];
@@ -234,10 +258,12 @@ export interface QuestArchiveRecord {
   character: AvatarGender;
   durationMs: number;
   preDurationMs: number;
+  surveyDurationMs?: number;
   totalAnswered: number;
   roomOrder: RoomId[];
   preAnswers: PreSimulationAnswer[];
   answers: QuestionnaireAnswer[];
+  surveyResponses?: Part4SurveyAnswer[];
   moveTimeMs: number;
   events: TelemetryEvent[];
   samples: SpatialSample[];

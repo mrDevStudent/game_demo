@@ -1,13 +1,16 @@
-import React, { useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowRight,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   FileText,
   Loader2,
   LogIn,
   Search,
   UserPlus,
+  X,
 } from 'lucide-react';
 import {
   AvatarGender,
@@ -27,6 +30,7 @@ interface DemographicsLandingProps {
   selectedAvatar: AvatarGender;
   initialData: DemographicsData | null;
   onAvatarChange: (avatar: AvatarGender) => void;
+  onListAccounts: () => Promise<ParticipantAccount[]>;
   onLookupAccount: (name: string) => Promise<ParticipantAccount | null>;
   onSubmitPreRegistration: (data: DemographicsData) => void;
   onResumePostAccount: (account: ParticipantAccount) => void;
@@ -41,12 +45,12 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
   selectedAvatar,
   initialData,
   onAvatarChange,
+  onListAccounts,
   onLookupAccount,
   onSubmitPreRegistration,
   onResumePostAccount,
   onRetryModels,
 }) => {
-  // Pre-Simulation registration state
   const [name, setName] = useState(initialData?.name ?? '');
   const [age, setAge] = useState(initialData?.age ? String(initialData.age) : '');
   const [gender, setGender] = useState<GenderOption>(initialData?.gender ?? 'male');
@@ -54,14 +58,117 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
   const [section, setSection] = useState(initialData?.section ?? '');
   const [consented, setConsented] = useState(initialData?.consented ?? false);
   const [checkingName, setCheckingName] = useState(false);
-  const [duplicateAccount, setDuplicateAccount] = useState<ParticipantAccount | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Post-Simulation returning sign-in state
   const [loginName, setLoginName] = useState('');
   const [lookingUp, setLookingUp] = useState(false);
   const [foundAccount, setFoundAccount] = useState<ParticipantAccount | null>(null);
   const [loginError, setLoginError] = useState<string | null>(null);
+
+  const [registeredAccounts, setRegisteredAccounts] = useState<ParticipantAccount[]>([]);
+  const [accountsLoading, setAccountsLoading] = useState(false);
+  const [accountsLoadError, setAccountsLoadError] = useState<string | null>(null);
+  const [dropdownOpen, setDropdownOpen] = useState(false);
+  const [highlightedIndex, setHighlightedIndex] = useState(0);
+
+  const comboboxRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+
+  const loadAccounts = useCallback(async () => {
+    setAccountsLoading(true);
+    setAccountsLoadError(null);
+    try {
+      const list = await onListAccounts();
+      setRegisteredAccounts(list);
+    } catch {
+      setAccountsLoadError('Unable to load registered names right now.');
+    } finally {
+      setAccountsLoading(false);
+    }
+  }, [onListAccounts]);
+
+  useEffect(() => {
+    if (!stageConfigReady || activeStage !== 'post') {
+      setDropdownOpen(false);
+      return;
+    }
+    let cancelled = false;
+    setAccountsLoading(true);
+    setAccountsLoadError(null);
+    onListAccounts()
+      .then((list) => {
+        if (!cancelled) setRegisteredAccounts(list);
+      })
+      .catch(() => {
+        if (!cancelled) setAccountsLoadError('Unable to load registered names right now.');
+      })
+      .finally(() => {
+        if (!cancelled) setAccountsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [activeStage, onListAccounts, stageConfigReady]);
+
+  useEffect(() => {
+    if (!dropdownOpen) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (comboboxRef.current && !comboboxRef.current.contains(event.target as Node)) {
+        setDropdownOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown);
+    };
+  }, [dropdownOpen]);
+
+  const filteredAccounts = useMemo(() => {
+    const q = loginName.trim().toLowerCase();
+    if (!q) return registeredAccounts;
+    return registeredAccounts
+      .filter((acc) => {
+        const nameMatch = acc.demographics.name.toLowerCase().includes(q);
+        const sectionMatch = acc.demographics.section.toLowerCase().includes(q);
+        const codeMatch = acc.participant.toLowerCase().includes(q);
+        return nameMatch || sectionMatch || codeMatch;
+      })
+      .sort((a, b) => {
+        const aPrefix = a.demographics.name.toLowerCase().startsWith(q) ? 0 : 1;
+        const bPrefix = b.demographics.name.toLowerCase().startsWith(q) ? 0 : 1;
+        if (aPrefix !== bPrefix) return aPrefix - bPrefix;
+        return a.demographics.name.localeCompare(b.demographics.name, undefined, {
+          sensitivity: 'base',
+        });
+      });
+  }, [loginName, registeredAccounts]);
+
+  useEffect(() => {
+    if (filteredAccounts.length === 0) {
+      setHighlightedIndex(0);
+    } else if (highlightedIndex >= filteredAccounts.length) {
+      setHighlightedIndex(0);
+    }
+  }, [filteredAccounts.length, highlightedIndex]);
+
+  useEffect(() => {
+    if (!dropdownOpen || !listRef.current) return;
+    const activeEl = listRef.current.querySelector<HTMLElement>(
+      `[data-option-index="${highlightedIndex}"]`
+    );
+    activeEl?.scrollIntoView({ block: 'nearest' });
+  }, [dropdownOpen, highlightedIndex]);
+
+  const selectAccount = useCallback(
+    (account: ParticipantAccount) => {
+      setLoginName(account.demographics.name);
+      setFoundAccount(account);
+      setLoginError(null);
+      setDropdownOpen(false);
+      onAvatarChange(account.character);
+    },
+    [onAvatarChange]
+  );
 
   const handleSelectGender = (option: GenderOption) => {
     setGender(option);
@@ -97,12 +204,10 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
     }
 
     setErrorMsg(null);
-    setDuplicateAccount(null);
     setCheckingName(true);
     try {
       const existing = await onLookupAccount(trimmedName);
       if (existing) {
-        setDuplicateAccount(existing);
         if (existing.postCompleted) {
           setErrorMsg(
             `"${existing.demographics.name}" has already completed both Pre-Simulation and Post-Simulation.`
@@ -161,59 +266,64 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-20 flex items-center justify-start p-3 sm:p-4 lg:p-10 pointer-events-none">
-      <div className="pointer-events-auto w-full max-w-[520px] landscape:max-w-[46vw] lg:landscape:max-w-[520px] max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-2rem)] lg:max-h-[calc(100vh-3rem)] overflow-y-auto rounded-2xl bg-white shadow-xl border border-slate-200/90 p-4 sm:p-5 lg:p-8 text-slate-900">
-        <div className="space-y-1 lg:space-y-2 mb-3.5 lg:mb-4">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <p className="text-[11px] lg:text-xs font-medium text-slate-500">
-              Campus Quest · Two-Stage Assessment
-            </p>
+    <div className="fixed inset-0 z-20 flex items-center justify-start px-3 pb-3 pt-16 sm:p-5 sm:pt-16 lg:p-10 lg:pt-16 pointer-events-none">
+      <div className="pointer-events-auto studio-sheet studio-scroll animate-deck-reveal w-full max-w-[510px] landscape:max-w-[46vw] lg:landscape:max-w-[510px] max-h-[calc(100dvh-4.75rem)] sm:max-h-[calc(100dvh-5.25rem)] lg:max-h-[calc(100vh-5.5rem)] overflow-y-auto rounded-[24px] p-5 sm:p-6 lg:p-8 text-slate-900 dark:text-slate-100">
+        {/* Clean Unboxed Header */}
+        <div className="space-y-2 mb-5">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-medium text-slate-500 dark:text-slate-300">
+            <span>Campus Quest</span>
+            <span aria-hidden="true">·</span>
+            <span>Two-Stage Simulation</span>
             {stageConfigReady && (
-              <span
-                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
-                  activeStage === 'pre'
-                    ? 'bg-blue-50 border-blue-200 text-blue-700'
-                    : 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                }`}
-              >
-                {activeStage === 'pre' ? (
-                  <UserPlus className="w-3 h-3 shrink-0" />
-                ) : (
-                  <LogIn className="w-3 h-3 shrink-0" />
-                )}
-                <span>
-                  {activeStage === 'pre' ? 'Pre-Simulation Mode' : 'Post-Simulation Mode'}
+              <>
+                <span aria-hidden="true">·</span>
+                <span
+                  className={`inline-flex items-center gap-1 font-semibold ${
+                    activeStage === 'pre'
+                      ? 'text-[#6D28D9] dark:text-violet-300'
+                      : 'text-emerald-700 dark:text-emerald-300'
+                  }`}
+                >
+                  {activeStage === 'pre' ? (
+                    <UserPlus className="w-3.5 h-3.5 shrink-0" />
+                  ) : (
+                    <LogIn className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {activeStage === 'pre' ? 'Pre-Simulation Active' : 'Post-Simulation Active'}
+                  </span>
                 </span>
-              </span>
+              </>
             )}
           </div>
 
-          <h1 className="font-display text-lg sm:text-xl lg:text-3xl font-bold tracking-tight text-slate-900">
+          <h1 className="font-display text-xl sm:text-2xl lg:text-[32px] font-bold tracking-tight text-slate-950 dark:text-white leading-[1.15]">
             Campus Quest Simulator
           </h1>
-          <p className="text-xs lg:text-sm text-slate-600 leading-relaxed">
+          <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
             {!stageConfigReady
               ? 'Loading active simulation session…'
               : activeStage === 'pre'
-              ? 'Register your demographic profile below to take the 20-item Pre-Simulation. Your name becomes your account for Post-Simulation next week.'
-              : 'Post-Simulation is active. Sign in with your registered full name from Pre-Simulation to begin the 20-item Post-Simulation.'}
+              ? 'Complete your profile below to begin the 20-item Pre-Simulation. Your name becomes your account for Post-Simulation next week.'
+              : 'Post-Simulation is active. Type or select your registered name from Pre-Simulation to resume your session.'}
           </p>
         </div>
 
         {!stageConfigReady ? (
-          <div className="flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-8 text-xs font-medium text-slate-600">
-            <Loader2 className="w-4 h-4 animate-spin text-blue-600 shrink-0" />
+          <div className="flex items-center justify-center gap-2.5 rounded-2xl bg-[#F6F7FB] dark:bg-[#162856] px-4 py-10 text-xs font-medium text-slate-600 dark:text-slate-300">
+            <Loader2 className="w-4 h-4 animate-spin text-[#6D28D9] dark:text-violet-300 shrink-0" />
             <span>Loading simulation mode…</span>
           </div>
         ) : activeStage === 'pre' ? (
-          <form onSubmit={handlePreSubmit} className="space-y-3 lg:space-y-4" noValidate>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 lg:gap-4">
+          <form onSubmit={handlePreSubmit} className="space-y-4" noValidate>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 lg:gap-3.5">
               <div className="sm:col-span-2">
                 <label
                   htmlFor="demo-name"
-                  className="block text-xs font-semibold text-slate-700 mb-1 lg:mb-1.5"
+                  className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5"
                 >
-                  Full Name (Account ID) <span className="text-rose-600">*</span>
+                  Full Name <span className="text-slate-400 dark:text-slate-400 font-normal">(Account ID)</span>{' '}
+                  <span className="text-rose-600 dark:text-rose-400">*</span>
                 </label>
                 <input
                   id="demo-name"
@@ -222,21 +332,20 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                   onChange={(e) => {
                     setName(e.target.value);
                     if (errorMsg) setErrorMsg(null);
-                    if (duplicateAccount) setDuplicateAccount(null);
                   }}
-                  placeholder="Enter your full name (used to sign in for Post-Sim)"
+                  placeholder="Enter your full name"
                   maxLength={80}
                   required
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 lg:px-3.5 lg:py-2.5 text-xs lg:text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                  className="w-full rounded-xl border border-slate-200 dark:border-[#2A4078] bg-[#F6F7FB] dark:bg-[#162856] px-3.5 py-2.5 text-xs sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-400 focus:bg-white dark:focus:bg-[#1C3268] focus:border-[#6D28D9] dark:focus:border-violet-400 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/15 transition-colors"
                 />
               </div>
 
               <div>
                 <label
                   htmlFor="demo-age"
-                  className="block text-xs font-semibold text-slate-700 mb-1 lg:mb-1.5"
+                  className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5"
                 >
-                  Age <span className="text-rose-600">*</span>
+                  Age <span className="text-rose-600 dark:text-rose-400">*</span>
                 </label>
                 <input
                   id="demo-age"
@@ -250,16 +359,16 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                   }}
                   placeholder="e.g. 19"
                   required
-                  className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 lg:px-3.5 lg:py-2.5 text-xs lg:text-sm font-mono-tabular text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                  className="w-full rounded-xl border border-slate-200 dark:border-[#2A4078] bg-[#F6F7FB] dark:bg-[#162856] px-3.5 py-2.5 text-xs sm:text-sm font-mono-tabular text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-400 focus:bg-white dark:focus:bg-[#1C3268] focus:border-[#6D28D9] dark:focus:border-violet-400 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/15 transition-colors"
                 />
               </div>
 
               <div>
                 <label
                   htmlFor="demo-section"
-                  className="block text-xs font-semibold text-slate-700 mb-1 lg:mb-1.5"
+                  className="block text-xs font-semibold text-slate-700 dark:text-slate-200 mb-1.5"
                 >
-                  Course &amp; Section <span className="text-rose-600">*</span>
+                  Course &amp; Section <span className="text-rose-600 dark:text-rose-400">*</span>
                 </label>
                 <select
                   id="demo-section"
@@ -269,15 +378,15 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                     if (errorMsg) setErrorMsg(null);
                   }}
                   required
-                  className={`w-full rounded-lg border border-slate-300 bg-white px-3 py-2 lg:px-3.5 lg:py-2.5 text-xs lg:text-sm focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20 ${
-                    section ? 'text-slate-900' : 'text-slate-400'
+                  className={`w-full rounded-xl border border-slate-200 dark:border-[#2A4078] bg-[#F6F7FB] dark:bg-[#162856] px-3.5 py-2.5 text-xs sm:text-sm focus:bg-white dark:focus:bg-[#1C3268] focus:border-[#6D28D9] dark:focus:border-violet-400 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/15 transition-colors ${
+                    section ? 'text-slate-900 dark:text-white font-medium' : 'text-slate-400 dark:text-slate-400'
                   }`}
                 >
                   <option value="" disabled>
-                    Select course &amp; section
+                    Select section
                   </option>
                   {COURSE_SECTIONS.map((item) => (
-                    <option key={item} value={item} className="text-slate-900">
+                    <option key={item} value={item} className="text-slate-900 dark:text-white dark:bg-[#0D1B3E]">
                       {item}
                     </option>
                   ))}
@@ -286,10 +395,18 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
             </div>
 
             <div className="space-y-2">
-              <span className="block text-xs font-semibold text-slate-700">
-                Gender <span className="text-rose-600">*</span>
-              </span>
-              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-xl bg-slate-100 border border-slate-200">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  Gender <span className="text-rose-600 dark:text-rose-400">*</span>
+                </span>
+                {gender !== 'other' && (
+                  <span className="text-[11px] text-slate-500 dark:text-slate-300">
+                    3D Model: <span className="font-semibold text-slate-700 dark:text-white capitalize">{selectedAvatar}</span>
+                  </span>
+                )}
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5 p-1 rounded-2xl bg-[#F2F4F8] dark:bg-[#162856]">
                 {(['male', 'female', 'other'] as GenderOption[]).map((option) => {
                   const active = gender === option;
                   const label = option === 'male' ? 'Male' : option === 'female' ? 'Female' : 'Other';
@@ -298,10 +415,10 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                       key={option}
                       type="button"
                       onClick={() => handleSelectGender(option)}
-                      className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 lg:px-3 lg:py-2 text-xs lg:text-sm font-semibold transition-colors whitespace-nowrap ${
+                      className={`min-h-[38px] flex items-center justify-center gap-1.5 rounded-xl px-2.5 py-2 text-xs sm:text-sm font-semibold transition-all whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6D28D9] ${
                         active
-                          ? 'bg-blue-600 text-white shadow-sm'
-                          : 'text-slate-700 hover:bg-white/70 hover:text-slate-900'
+                          ? 'bg-[#111318] dark:bg-[#6D28D9] text-white shadow-sm'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-white/60 dark:hover:bg-[#223972]'
                       }`}
                     >
                       {active && <Check className="w-3.5 h-3.5 shrink-0" />}
@@ -312,13 +429,13 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
               </div>
 
               {gender === 'other' && (
-                <div className="space-y-2 pt-1">
+                <div className="space-y-2.5 pt-1 animate-deck-reveal">
                   <div>
                     <label
                       htmlFor="demo-gender-other"
-                      className="block text-[11px] font-semibold text-slate-600 mb-1"
+                      className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1"
                     >
-                      Other (Please specify) <span className="text-rose-600">*</span>
+                      Other (Please specify) <span className="text-rose-600 dark:text-rose-400">*</span>
                     </label>
                     <input
                       id="demo-gender-other"
@@ -331,24 +448,24 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                       placeholder="Specify gender"
                       maxLength={60}
                       required
-                      className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs lg:text-sm text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                      className="w-full rounded-xl border border-slate-200 dark:border-[#2A4078] bg-[#F6F7FB] dark:bg-[#162856] px-3.5 py-2 text-xs sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:bg-white dark:focus:bg-[#1C3268] focus:border-[#6D28D9] dark:focus:border-violet-400 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/15"
                     />
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3 py-2">
-                    <span className="text-[11px] font-semibold text-slate-600">
+                  <div className="flex items-center justify-between gap-2 rounded-xl bg-[#F6F7FB] dark:bg-[#162856] px-3.5 py-2">
+                    <span className="text-xs font-semibold text-slate-600 dark:text-slate-300">
                       3D Character Model
                     </span>
-                    <div className="flex items-center gap-1.5">
+                    <div className="flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/70 dark:bg-[#0D1B3E]">
                       {(['female', 'male'] as AvatarGender[]).map((av) => (
                         <button
                           key={av}
                           type="button"
                           onClick={() => onAvatarChange(av)}
-                          className={`rounded-md px-2.5 py-1 text-[11px] font-semibold transition-colors ${
+                          className={`rounded-md px-3 py-1 text-[11px] font-semibold transition-colors whitespace-nowrap ${
                             selectedAvatar === av
-                              ? 'bg-blue-600 text-white'
-                              : 'bg-white border border-slate-300 text-slate-700 hover:bg-slate-100'
+                              ? 'bg-[#111318] dark:bg-[#6D28D9] text-white shadow-sm'
+                              : 'text-slate-700 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
                           }`}
                         >
                           {av === 'female' ? 'Female' : 'Male'}
@@ -358,37 +475,32 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                   </div>
                 </div>
               )}
-
-              {gender !== 'other' && (
-                <p className="text-[11px] lg:text-xs text-slate-500">
-                  Automatically assigns the {selectedAvatar} 3D character model shown in the campus preview.
-                </p>
-              )}
             </div>
 
-            <div className="pt-2 border-t border-slate-200">
-              <div className="flex items-center gap-2 mb-1.5 lg:mb-2">
-                <FileText className="w-4 h-4 text-slate-600 shrink-0" />
-                <h2 className="text-xs font-semibold text-slate-800 uppercase tracking-wide">
+            {/* Clean Hairline-Separated Informed Consent */}
+            <div className="pt-3.5 border-t border-slate-100 dark:border-[#2A4078]">
+              <div className="flex items-center gap-2 mb-2">
+                <FileText className="w-4 h-4 text-[#6D28D9] dark:text-violet-300 shrink-0" />
+                <h2 className="text-xs font-semibold text-slate-800 dark:text-white">
                   Informed Consent Letter
                 </h2>
               </div>
-              <div className="max-h-24 lg:max-h-32 overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 p-2.5 lg:p-3 text-xs text-slate-600 leading-relaxed space-y-2">
-                <p className="font-semibold text-slate-800">
+              <div className="studio-scroll max-h-24 lg:max-h-28 overflow-y-auto rounded-xl bg-[#F6F7FB] dark:bg-[#162856] p-3 text-xs text-slate-600 dark:text-slate-300 leading-relaxed space-y-2">
+                <p className="font-semibold text-slate-900 dark:text-white">
                   Participant Consent for Digital Guidance Counseling Simulation Study
                 </p>
                 <p>
-                  <strong>Purpose:</strong> You are invited to participate in an interactive 3D guidance counseling simulation study evaluating ethical decision-making across separate Pre-Simulation and Post-Simulation sessions.
+                  <strong className="text-slate-800 dark:text-slate-100">Purpose:</strong> You are invited to participate in an interactive 3D guidance counseling simulation study evaluating ethical decision-making across separate Pre-Simulation and Post-Simulation sessions.
                 </p>
                 <p>
-                  <strong>Procedures:</strong> After registering, you will complete the 20-item Pre-Simulation across Area 1 through Area 4. Your name will serve as your account so you can return later (e.g., one week afterward) to complete the 20-item Post-Simulation.
+                  <strong className="text-slate-800 dark:text-slate-100">Procedures:</strong> After registering, you will complete the 20-item Pre-Simulation across Area 1 through Area 4. Your name will serve as your account so you can return later (e.g., one week afterward) to complete the 20-item Post-Simulation.
                 </p>
                 <p>
-                  <strong>Confidentiality &amp; Voluntary Participation:</strong> Your name, course and section, responses, and timestamps are recorded under a generated 6-character participant code so your Pre-Simulation and Post-Simulation sessions stay linked. Participation is voluntary and you may stop at any time.
+                  <strong className="text-slate-800 dark:text-slate-100">Confidentiality &amp; Voluntary Participation:</strong> Your name, course and section, responses, and timestamps are recorded under a generated 6-character participant code so your Pre-Simulation and Post-Simulation sessions stay linked. Participation is voluntary and you may stop at any time.
                 </p>
               </div>
 
-              <label className="mt-2.5 lg:mt-3 flex items-start gap-2.5 cursor-pointer select-none">
+              <label className="mt-3 flex items-start gap-2.5 cursor-pointer select-none">
                 <input
                   type="checkbox"
                   checked={consented}
@@ -396,9 +508,9 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                     setConsented(e.target.checked);
                     if (errorMsg) setErrorMsg(null);
                   }}
-                  className="mt-0.5 h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-600"
+                  className="mt-0.5 h-4 w-4 rounded border-slate-300 dark:border-[#365196] text-[#6D28D9] focus:ring-[#6D28D9]"
                 />
-                <span className="text-xs text-slate-700 leading-snug">
+                <span className="text-xs text-slate-700 dark:text-slate-200 leading-snug">
                   I have read the Informed Consent Letter above and voluntarily agree to participate in this study.
                 </span>
               </label>
@@ -407,14 +519,14 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
             {(errorMsg || modelsError) && (
               <div
                 role="alert"
-                className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700"
+                className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-transparent dark:border-rose-500/30 px-3.5 py-2.5 text-xs font-medium text-rose-700 dark:text-rose-200"
               >
                 <span className="break-words">{modelsError ?? errorMsg}</span>
                 {modelsError && onRetryModels && (
                   <button
                     type="button"
                     onClick={onRetryModels}
-                    className="shrink-0 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 transition-colors"
+                    className="shrink-0 rounded-lg bg-white dark:bg-rose-900/60 px-2.5 py-1 text-[11px] font-semibold text-rose-700 dark:text-rose-100 shadow-xs hover:bg-rose-100 dark:hover:bg-rose-900 transition-colors"
                   >
                     Retry
                   </button>
@@ -425,7 +537,7 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
             <button
               type="submit"
               disabled={!modelsLoaded || Boolean(modelsError) || checkingName}
-              className="w-full flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 lg:px-5 lg:py-3 text-xs lg:text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+              className="tactile-tile w-full min-h-[46px] flex items-center justify-center gap-2 rounded-2xl bg-[#6D28D9] border-b-[3px] border-[#4C1D95] px-5 py-3 text-xs sm:text-sm font-semibold text-white hover:bg-[#5B21B6] disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6D28D9] focus-visible:ring-offset-2"
             >
               {!modelsLoaded && !modelsError ? (
                 <>
@@ -448,32 +560,129 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
         ) : (
           <div className="space-y-4">
             <form onSubmit={handlePostLookup} className="space-y-3" noValidate>
-              <div>
-                <label
-                  htmlFor="post-login-name"
-                  className="block text-xs font-semibold text-slate-700 mb-1.5"
-                >
-                  Registered Full Name <span className="text-rose-600">*</span>
-                </label>
+              <div ref={comboboxRef} className="relative">
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <label
+                    htmlFor="post-login-name"
+                    className="block text-xs font-semibold text-slate-700 dark:text-slate-200"
+                  >
+                    Registered Full Name <span className="text-rose-600 dark:text-rose-400">*</span>
+                  </label>
+                  {registeredAccounts.length > 0 && (
+                    <span className="text-[11px] font-mono-tabular text-slate-400 dark:text-slate-400">
+                      {loginName.trim()
+                        ? `${filteredAccounts.length} of ${registeredAccounts.length} matching`
+                        : `${registeredAccounts.length} registered`}
+                    </span>
+                  )}
+                </div>
+
                 <div className="flex gap-2">
-                  <input
-                    id="post-login-name"
-                    type="text"
-                    value={loginName}
-                    onChange={(e) => {
-                      setLoginName(e.target.value);
-                      if (loginError) setLoginError(null);
-                      if (foundAccount) setFoundAccount(null);
-                    }}
-                    placeholder="Enter the exact name registered in Pre-Sim"
-                    maxLength={80}
-                    required
-                    className="flex-1 rounded-lg border border-slate-300 bg-white px-3.5 py-2.5 text-xs lg:text-sm text-slate-900 placeholder:text-slate-400 focus:border-emerald-600 focus:outline-none focus:ring-2 focus:ring-emerald-600/20"
-                  />
+                  <div className="relative flex-1">
+                    <input
+                      id="post-login-name"
+                      type="text"
+                      role="combobox"
+                      aria-expanded={dropdownOpen}
+                      aria-controls="post-account-listbox"
+                      aria-autocomplete="list"
+                      autoComplete="off"
+                      value={loginName}
+                      onFocus={() => {
+                        setDropdownOpen(true);
+                        if (registeredAccounts.length === 0 && !accountsLoading) {
+                          void loadAccounts();
+                        }
+                      }}
+                      onChange={(e) => {
+                        setLoginName(e.target.value);
+                        setDropdownOpen(true);
+                        setHighlightedIndex(0);
+                        if (loginError) setLoginError(null);
+                        if (foundAccount) setFoundAccount(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'ArrowDown') {
+                          e.preventDefault();
+                          if (!dropdownOpen) {
+                            setDropdownOpen(true);
+                            return;
+                          }
+                          if (filteredAccounts.length > 0) {
+                            setHighlightedIndex((prev) => (prev + 1) % filteredAccounts.length);
+                          }
+                        } else if (e.key === 'ArrowUp') {
+                          e.preventDefault();
+                          if (!dropdownOpen) {
+                            setDropdownOpen(true);
+                            return;
+                          }
+                          if (filteredAccounts.length > 0) {
+                            setHighlightedIndex((prev) =>
+                              (prev - 1 + filteredAccounts.length) % filteredAccounts.length
+                            );
+                          }
+                        } else if (e.key === 'Enter') {
+                          if (dropdownOpen && filteredAccounts[highlightedIndex]) {
+                            e.preventDefault();
+                            selectAccount(filteredAccounts[highlightedIndex]);
+                          }
+                        } else if (e.key === 'Escape') {
+                          if (dropdownOpen) {
+                            e.preventDefault();
+                            setDropdownOpen(false);
+                          }
+                        }
+                      }}
+                      placeholder="Type to filter or pick your name…"
+                      maxLength={80}
+                      required
+                      className="w-full rounded-xl border border-slate-200 dark:border-[#2A4078] bg-[#F6F7FB] dark:bg-[#162856] pl-3.5 pr-16 py-2.5 text-xs sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:bg-white dark:focus:bg-[#1C3268] focus:border-emerald-600 dark:focus:border-emerald-400 focus:outline-none focus:ring-2 focus:ring-emerald-600/15 transition-colors"
+                    />
+                    <div className="absolute inset-y-0 right-1.5 flex items-center gap-0.5">
+                      {loginName.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setLoginName('');
+                            setFoundAccount(null);
+                            setLoginError(null);
+                            setHighlightedIndex(0);
+                            setDropdownOpen(true);
+                          }}
+                          aria-label="Clear search"
+                          className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-[#253B73] transition-colors"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setDropdownOpen((prev) => {
+                            const next = !prev;
+                            if (next && registeredAccounts.length === 0 && !accountsLoading) {
+                              void loadAccounts();
+                            }
+                            return next;
+                          });
+                        }}
+                        aria-label={dropdownOpen ? 'Close name list' : 'Open name list'}
+                        className="p-1.5 rounded-lg text-slate-500 dark:text-slate-300 hover:text-slate-800 dark:hover:text-white hover:bg-slate-200/60 dark:hover:bg-[#253B73] transition-colors"
+                      >
+                        {dropdownOpen ? (
+                          <ChevronUp className="w-4 h-4" />
+                        ) : (
+                          <ChevronDown className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
                   <button
                     type="submit"
                     disabled={lookingUp}
-                    className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-slate-900 px-3.5 py-2.5 text-xs font-semibold text-white hover:bg-slate-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+                    className="tactile-tile min-h-[44px] inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#111318] dark:bg-[#253B73] px-4 py-2.5 text-xs font-semibold text-white hover:bg-[#1E222D] dark:hover:bg-[#314D94] disabled:opacity-60 whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#111318] focus-visible:ring-offset-2"
                   >
                     {lookingUp ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
@@ -483,19 +692,99 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                     <span>Find Account</span>
                   </button>
                 </div>
+
+                {dropdownOpen && (
+                  <div
+                    ref={listRef}
+                    id="post-account-listbox"
+                    role="listbox"
+                    aria-label="Registered Pre-Simulation accounts"
+                    className="studio-scroll absolute left-0 right-0 z-30 mt-1.5 max-h-56 sm:max-h-60 overflow-y-auto rounded-2xl border border-slate-200 dark:border-[#2A4078] bg-white dark:bg-[#0D1B3E] py-1 shadow-xl"
+                  >
+                    {accountsLoading && registeredAccounts.length === 0 ? (
+                      <div className="flex items-center justify-center gap-2 px-4 py-5 text-xs text-slate-500 dark:text-slate-300">
+                        <Loader2 className="w-4 h-4 animate-spin text-emerald-600 dark:text-emerald-400 shrink-0" />
+                        <span>Loading registered names…</span>
+                      </div>
+                    ) : accountsLoadError && registeredAccounts.length === 0 ? (
+                      <div className="flex items-center justify-between gap-2 px-4 py-3.5 text-xs text-rose-700 dark:text-rose-200">
+                        <span>{accountsLoadError}</span>
+                        <button
+                          type="button"
+                          onClick={() => void loadAccounts()}
+                          className="shrink-0 rounded-lg bg-rose-50 dark:bg-rose-900/50 px-2.5 py-1 text-[11px] font-semibold text-rose-700 dark:text-rose-100 hover:bg-rose-100 transition-colors"
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    ) : filteredAccounts.length === 0 ? (
+                      <div className="px-4 py-4 text-xs text-slate-500 dark:text-slate-300">
+                        {registeredAccounts.length === 0
+                          ? 'No Pre-Simulation accounts found yet.'
+                          : 'No matching names found. Check spelling or click Find Account.'}
+                      </div>
+                    ) : (
+                      filteredAccounts.map((acc, index) => {
+                        const isHighlighted = index === highlightedIndex;
+                        const isSelected = foundAccount?.accountKey === acc.accountKey;
+                        return (
+                          <button
+                            key={acc.accountKey}
+                            type="button"
+                            role="option"
+                            data-option-index={index}
+                            aria-selected={isSelected}
+                            onMouseEnter={() => setHighlightedIndex(index)}
+                            onMouseDown={(e) => e.preventDefault()}
+                            onClick={() => selectAccount(acc)}
+                            className={`w-full flex items-center justify-between gap-3 px-3.5 py-2.5 text-left transition-colors border-b border-slate-100 dark:border-[#223972] last:border-b-0 ${
+                              isHighlighted || isSelected
+                                ? 'bg-emerald-50/90 dark:bg-[#193368]'
+                                : 'hover:bg-[#F6F7FB] dark:hover:bg-[#162856]'
+                            }`}
+                          >
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-center gap-1.5">
+                                <span className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white truncate">
+                                  {acc.demographics.name}
+                                </span>
+                                {isSelected && (
+                                  <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                                )}
+                              </div>
+                              <p className="text-[11px] text-slate-500 dark:text-slate-300 truncate">
+                                {acc.demographics.section} · Code{' '}
+                                <span className="font-mono-tabular">{acc.participant}</span>
+                              </p>
+                            </div>
+                            <span
+                              className={`shrink-0 text-[11px] font-semibold whitespace-nowrap ${
+                                acc.postCompleted
+                                  ? 'text-amber-700 dark:text-amber-300'
+                                  : 'text-emerald-700 dark:text-emerald-300'
+                              }`}
+                            >
+                              {acc.postCompleted ? 'Completed' : 'Ready'}
+                            </span>
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
               </div>
 
               {(loginError || modelsError) && (
                 <div
                   role="alert"
-                  className="flex items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700"
+                  className="flex items-center justify-between gap-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-transparent dark:border-rose-500/30 px-3.5 py-2.5 text-xs font-medium text-rose-700 dark:text-rose-200"
                 >
                   <span className="break-words">{modelsError ?? loginError}</span>
                   {modelsError && onRetryModels && (
                     <button
                       type="button"
                       onClick={onRetryModels}
-                      className="shrink-0 rounded-md border border-rose-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-rose-700 hover:bg-rose-100 transition-colors"
+                      className="shrink-0 rounded-lg bg-white dark:bg-rose-900/60 px-2.5 py-1 text-[11px] font-semibold text-rose-700 dark:text-rose-100 hover:bg-rose-100 transition-colors"
                     >
                       Retry
                     </button>
@@ -505,48 +794,50 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
             </form>
 
             {foundAccount && (
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-4 space-y-3">
-                <div className="flex items-start justify-between gap-2">
+              <div className="animate-deck-reveal pt-4 border-t border-slate-100 dark:border-[#2A4078] space-y-4">
+                <div className="flex items-start justify-between gap-3">
                   <div className="min-w-0">
-                    <span className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wide text-emerald-800">
-                      <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                      <CheckCircle2 className="w-4 h-4 shrink-0" />
                       <span>Account Found</span>
                     </span>
-                    <h3 className="font-display text-base font-bold text-slate-900 truncate mt-0.5">
+                    <h3 className="font-display text-lg font-bold text-slate-950 dark:text-white truncate mt-0.5">
                       {foundAccount.demographics.name}
                     </h3>
+                    <p className="text-xs text-slate-500 dark:text-slate-300 mt-0.5">
+                      Age {foundAccount.demographics.age} ·{' '}
+                      {formatGenderDisplay(
+                        foundAccount.demographics.gender,
+                        foundAccount.demographics.genderOther
+                      )}{' '}
+                      · Avatar: <span className="capitalize">{foundAccount.character}</span>
+                    </p>
                   </div>
-                  <span className="font-mono-tabular text-xs font-bold text-blue-700 bg-white border border-slate-200 rounded-md px-2 py-1 shrink-0">
-                    {foundAccount.participant}
-                  </span>
+                  <div className="text-right shrink-0">
+                    <span className="block text-[11px] text-slate-400">Code</span>
+                    <span className="font-mono-tabular text-sm font-bold text-[#6D28D9] dark:text-violet-300">
+                      {foundAccount.participant}
+                    </span>
+                  </div>
                 </div>
 
-                <div className="grid grid-cols-2 gap-2 text-xs text-slate-700">
-                  <div className="rounded-lg bg-white border border-emerald-200/80 px-3 py-2">
-                    <span className="block text-[10.5px] text-slate-500">Course &amp; Section</span>
-                    <span className="font-semibold text-slate-900">
+                <div className="grid grid-cols-2 gap-3 rounded-2xl bg-[#F6F7FB] dark:bg-[#162856] p-3.5">
+                  <div>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-300">Course &amp; Section</span>
+                    <span className="text-xs sm:text-sm font-semibold text-slate-900 dark:text-white">
                       {foundAccount.demographics.section}
                     </span>
                   </div>
-                  <div className="rounded-lg bg-white border border-emerald-200/80 px-3 py-2">
-                    <span className="block text-[10.5px] text-slate-500">Pre-Sim Score</span>
-                    <span className="font-mono-tabular font-bold text-emerald-800">
+                  <div>
+                    <span className="block text-[11px] text-slate-500 dark:text-slate-300">Pre-Sim Score</span>
+                    <span className="font-mono-tabular text-sm font-bold text-emerald-700 dark:text-emerald-300">
                       {foundAccount.preScorePercent}%
                     </span>
                   </div>
                 </div>
 
-                <p className="text-[11px] text-slate-600">
-                  Age {foundAccount.demographics.age} ·{' '}
-                  {formatGenderDisplay(
-                    foundAccount.demographics.gender,
-                    foundAccount.demographics.genderOther
-                  )}{' '}
-                  · 3D Avatar: {foundAccount.character}
-                </p>
-
                 {foundAccount.postCompleted ? (
-                  <div className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs font-medium text-amber-900">
+                  <div className="rounded-xl bg-amber-50 dark:bg-amber-950/45 border border-transparent dark:border-amber-500/30 px-3.5 py-2.5 text-xs font-medium text-amber-900 dark:text-amber-100">
                     Post-Simulation has already been completed for this account. Each participant may complete each stage once.
                   </div>
                 ) : (
@@ -554,7 +845,7 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                     type="button"
                     disabled={!modelsLoaded || Boolean(modelsError)}
                     onClick={() => onResumePostAccount(foundAccount)}
-                    className="w-full flex items-center justify-center gap-2 rounded-xl bg-emerald-600 px-4 py-2.5 lg:px-5 lg:py-3 text-xs lg:text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed transition-colors whitespace-nowrap"
+                    className="tactile-tile w-full min-h-[46px] flex items-center justify-center gap-2 rounded-2xl bg-emerald-600 border-b-[3px] border-emerald-800 px-5 py-3 text-xs sm:text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-2"
                   >
                     {!modelsLoaded && !modelsError ? (
                       <>

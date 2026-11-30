@@ -5,6 +5,7 @@ import {
   calculatePreScorePercent,
   CAMPUS_ROOMS,
 } from '../data/questionnaires';
+import { calculatePart4Mean } from '../data/part4Survey';
 import { formatGenderDisplay, QuestResult } from '../types';
 
 interface CompletionSummaryProps {
@@ -29,7 +30,7 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
   onRetryArchive,
   onRestart,
 }) => {
-  const [responseTab, setResponseTab] = useState<'pre' | 'post'>('post');
+  const [responseTab, setResponseTab] = useState<'pre' | 'post' | 'survey'>('post');
   const preScorePercent =
     result.preScorePercentOverride ?? calculatePreScorePercent(result.preAnswers);
   const preAnsweredCount =
@@ -37,50 +38,54 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
       ? result.preAnswers.length
       : (result.preAnsweredCountOverride ?? 20);
   const postScorePercent = calculatePostScorePercent(result.answers);
+  const surveyResponses = result.surveyResponses ?? [];
+  const surveyMean = calculatePart4Mean(surveyResponses);
 
   return (
-    <div className="fixed inset-0 z-20 flex items-center justify-center p-3 sm:p-4 pointer-events-none">
-      <div className="pointer-events-auto w-full max-w-xl max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-2rem)] overflow-y-auto rounded-2xl bg-white shadow-xl border border-slate-200 p-4 sm:p-6 lg:p-7 text-slate-900">
+    <div className="fixed inset-0 z-20 flex items-center justify-center px-3 pb-3 pt-16 sm:p-5 pointer-events-none">
+      <div className="pointer-events-auto studio-sheet studio-scroll animate-deck-reveal w-full max-w-xl max-h-[calc(100dvh-4.75rem)] sm:max-h-[calc(100dvh-2.5rem)] overflow-y-auto rounded-[24px] p-5 sm:p-6 lg:p-7 text-slate-900 dark:text-slate-100">
         <div className="text-center mb-5">
-          <p className="text-xs font-medium text-emerald-700 mb-1">
-            Pre-Simulation (20) &amp; Post-Simulation (20) Completed
+          <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-300 mb-1">
+            {surveyResponses.length > 0
+              ? 'Pre-Simulation (20), Post-Simulation (20) & Part IV Survey (20) Completed'
+              : 'Pre-Simulation (20) & Post-Simulation (20) Completed'}
           </p>
-          <h2 className="font-display text-2xl font-bold tracking-tight text-slate-900">
+          <h2 className="font-display text-2xl sm:text-[28px] font-bold tracking-tight text-slate-950 dark:text-white">
             Simulation Complete
           </h2>
-          <p className="text-xs text-slate-500 mt-1">
+          <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-300 mt-1">
             Share the participant code below with your researcher or instructor.
           </p>
 
-          <div className="mt-4 inline-block rounded-xl bg-slate-50 border border-slate-200 px-6 py-3">
-            <span className="block text-[11px] font-medium text-slate-500 mb-0.5">
+          <div className="mt-4 inline-block rounded-2xl bg-[#F6F7FB] dark:bg-[#162856] border border-transparent dark:border-[#2A4078] px-7 py-3">
+            <span className="block text-[11px] font-medium text-slate-500 dark:text-slate-300 mb-0.5">
               Participant Code
             </span>
-            <span className="font-mono-tabular text-3xl font-bold tracking-[0.22em] text-blue-700">
+            <span className="font-mono-tabular text-3xl font-bold tracking-[0.22em] text-[#6D28D9] dark:text-violet-300">
               {result.participant}
             </span>
           </div>
 
           <div className="mt-3 flex items-center justify-center">
             {archiveState === 'saving' && (
-              <span className="inline-flex items-center gap-1.5 rounded-lg bg-blue-50 border border-blue-200 px-3 py-1 text-xs font-medium text-blue-700">
-                <CloudUpload className="w-3.5 h-3.5 animate-pulse shrink-0" />
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#6D28D9] dark:text-violet-300">
+                <CloudUpload className="w-4 h-4 animate-pulse shrink-0" />
                 <span>Archiving session record…</span>
               </span>
             )}
             {archiveState === 'saved' && (
-              <span className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-50 border border-emerald-200 px-3 py-1 text-xs font-medium text-emerald-700">
-                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-300">
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
                 <span>Archived to Researcher Database</span>
               </span>
             )}
             {archiveState === 'error' && (
-              <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-lg bg-rose-50 border border-rose-200 px-3 py-1.5 text-xs text-rose-700">
+              <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-transparent dark:border-rose-500/30 px-3 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-200">
                 <span>Could not save automatically{archiveError ? ` (${archiveError})` : ''}.</span>
                 <button
                   type="button"
                   onClick={onRetryArchive}
-                  className="inline-flex items-center gap-1 font-semibold underline hover:text-rose-900"
+                  className="inline-flex items-center gap-1 font-semibold underline hover:text-rose-900 dark:hover:text-white"
                 >
                   <RefreshCw className="w-3 h-3" />
                   <span>Retry</span>
@@ -90,61 +95,64 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
           </div>
         </div>
 
+        {/* Clean 4-Metric Strip */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mb-5">
-          <div className="rounded-xl border border-blue-200 bg-blue-50/70 p-3">
-            <span className="block text-[11px] font-medium text-blue-800">Pre-Sim Score</span>
-            <span className="font-mono-tabular text-lg font-bold text-blue-900">
+          <div className="rounded-2xl bg-violet-50/75 dark:bg-[#1E2B62] border border-transparent dark:border-violet-400/30 p-3">
+            <span className="block text-[11px] font-medium text-violet-900 dark:text-violet-200">Pre-Sim Score</span>
+            <span className="font-mono-tabular text-xl font-bold text-[#6D28D9] dark:text-violet-300">
               {preScorePercent}%
             </span>
-            <span className="block text-[10px] text-blue-700 mt-0.5">
+            <span className="block text-[10.5px] text-violet-700 dark:text-violet-300 mt-0.5">
               {preAnsweredCount}/20 items
             </span>
           </div>
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3">
-            <span className="block text-[11px] font-medium text-emerald-800">Post-Sim Score</span>
-            <span className="font-mono-tabular text-lg font-bold text-emerald-900">
+          <div className="rounded-2xl bg-emerald-50/80 dark:bg-[#14374E] border border-transparent dark:border-emerald-500/30 p-3">
+            <span className="block text-[11px] font-medium text-emerald-900 dark:text-emerald-200">Post-Sim Score</span>
+            <span className="font-mono-tabular text-xl font-bold text-emerald-700 dark:text-emerald-300">
               {postScorePercent}%
             </span>
-            <span className="block text-[10px] text-emerald-700 mt-0.5">
+            <span className="block text-[10.5px] text-emerald-700 dark:text-emerald-300 mt-0.5">
               {result.totalAnswered}/20 items
             </span>
           </div>
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-            <span className="block text-[11px] text-slate-500">Pre · Post Time</span>
-            <span className="font-mono-tabular text-base font-bold text-slate-900">
+          <div className="rounded-2xl bg-[#F6F7FB] dark:bg-[#162856] border border-transparent dark:border-[#2A4078] p-3">
+            <span className="block text-[11px] text-slate-500 dark:text-slate-300">Pre · Post Time</span>
+            <span className="font-mono-tabular text-sm font-bold text-slate-900 dark:text-white mt-1 block">
               {formatTime(result.preDurationMs)} · {formatTime(result.durationMs)}
             </span>
           </div>
-          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
-            <span className="block text-[11px] text-slate-500">Move Time</span>
-            <span className="font-mono-tabular text-base font-bold text-slate-900">
+          <div className="rounded-2xl bg-[#F6F7FB] dark:bg-[#162856] border border-transparent dark:border-[#2A4078] p-3">
+            <span className="block text-[11px] text-slate-500 dark:text-slate-300">Move Time</span>
+            <span className="font-mono-tabular text-base font-bold text-slate-900 dark:text-white mt-1 block">
               {formatTime(result.moveTimeMs)}
             </span>
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5 mb-4 text-xs text-slate-600 space-y-1">
-          <div className="flex justify-between">
+        {/* Hairline Participant Details */}
+        <div className="divide-y divide-slate-100 dark:divide-[#2A4078] text-xs text-slate-600 dark:text-slate-300 mb-4 border-y border-slate-100 dark:border-[#2A4078]">
+          <div className="flex justify-between py-2">
             <span>Participant</span>
-            <span className="font-semibold text-slate-900">
+            <span className="font-semibold text-slate-950 dark:text-white">
               {result.demographics.name || 'Unnamed'}
             </span>
           </div>
-          <div className="flex justify-between">
+          <div className="flex justify-between py-2">
             <span>Age / Course &amp; Section</span>
-            <span className="font-semibold text-slate-900">
+            <span className="font-semibold text-slate-950 dark:text-white">
               {result.demographics.age} · {result.demographics.section}
             </span>
           </div>
-          <div className="flex justify-between">
+          <div className="flex justify-between py-2">
             <span>Gender / 3D Model</span>
-            <span className="font-semibold text-slate-900">
-              {formatGenderDisplay(result.demographics.gender, result.demographics.genderOther)} ({result.character})
+            <span className="font-semibold text-slate-950 dark:text-white">
+              {formatGenderDisplay(result.demographics.gender, result.demographics.genderOther)} (
+              <span className="capitalize">{result.character}</span>)
             </span>
           </div>
-          <div className="flex justify-between">
-            <span>Area Order</span>
-            <span className="font-semibold text-slate-900">
+          <div className="flex justify-between gap-4 py-2">
+            <span className="shrink-0">Area Order</span>
+            <span className="font-semibold text-slate-950 dark:text-white text-right">
               {result.roomOrder
                 .map((id) => CAMPUS_ROOMS.find((r) => r.id === id)?.name ?? id)
                 .join(' → ')}
@@ -152,19 +160,20 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
           </div>
         </div>
 
-        <div className="mb-4 rounded-xl border border-slate-200 bg-slate-50 p-3">
+        {/* Recorded Responses */}
+        <div className="mb-4">
           <div className="flex items-center justify-between gap-2 mb-2">
-            <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+            <p className="text-xs font-semibold text-slate-600 dark:text-slate-300">
               Recorded Responses
             </p>
-            <div className="inline-flex rounded-lg bg-slate-200/80 p-0.5 text-[11px] font-semibold">
+            <div className="inline-flex rounded-xl bg-[#F2F4F8] dark:bg-[#162856] p-1 text-xs font-semibold">
               <button
                 type="button"
                 onClick={() => setResponseTab('pre')}
-                className={`rounded-md px-2.5 py-1 transition-colors ${
+                className={`rounded-lg px-2.5 py-1 transition-colors whitespace-nowrap ${
                   responseTab === 'pre'
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-[#111318] dark:bg-[#6D28D9] text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
                 }`}
               >
                 Pre ({preAnsweredCount})
@@ -172,57 +181,97 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
               <button
                 type="button"
                 onClick={() => setResponseTab('post')}
-                className={`rounded-md px-2.5 py-1 transition-colors ${
+                className={`rounded-lg px-2.5 py-1 transition-colors whitespace-nowrap ${
                   responseTab === 'post'
-                    ? 'bg-white text-slate-900 shadow-sm'
-                    : 'text-slate-600 hover:text-slate-900'
+                    ? 'bg-[#111318] dark:bg-emerald-600 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
                 }`}
               >
                 Post ({result.answers.length})
               </button>
+              {surveyResponses.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setResponseTab('survey')}
+                  className={`rounded-lg px-2.5 py-1 transition-colors whitespace-nowrap ${
+                    responseTab === 'survey'
+                      ? 'bg-[#111318] dark:bg-emerald-600 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
+                  }`}
+                >
+                  Part IV ({surveyResponses.length})
+                </button>
+              )}
             </div>
           </div>
 
-          <div className="max-h-44 overflow-y-auto space-y-1.5 text-xs">
+          <div className="studio-scroll max-h-44 overflow-y-auto rounded-2xl bg-[#F6F7FB] dark:bg-[#162856] border border-transparent dark:border-[#2A4078] px-3.5 py-1 divide-y divide-slate-200/60 dark:divide-[#2A4078] text-xs">
             {responseTab === 'pre'
               ? result.preAnswers.length > 0
                 ? result.preAnswers.map((ans) => (
                     <div
                       key={ans.questionId}
-                      className="flex items-center justify-between gap-3 py-1 border-b border-slate-200/70 last:border-b-0"
+                      className="flex items-center justify-between gap-3 py-2"
                     >
-                      <span className="text-slate-700 truncate">
+                      <span className="text-slate-700 dark:text-slate-200 truncate">
                         Q{ans.itemNumber} · {ans.areaTitle}
                       </span>
-                      <span className="font-mono-tabular font-bold text-blue-700 shrink-0">
+                      <span className="font-mono-tabular font-bold text-[#6D28D9] dark:text-violet-300 shrink-0">
                         Option {ans.selectedOption}
                       </span>
                     </div>
                   ))
                 : (
-                  <p className="py-2 text-slate-600 leading-relaxed">
+                  <p className="py-3 text-slate-600 dark:text-slate-300 leading-relaxed">
                     Pre-Simulation ({preAnsweredCount} items) was archived in an earlier session. Recorded Pre-Sim Score:{' '}
-                    <span className="font-mono-tabular font-bold text-blue-700">{preScorePercent}%</span>.
+                    <span className="font-mono-tabular font-bold text-[#6D28D9] dark:text-violet-300">
+                      {preScorePercent}%
+                    </span>
+                    .
                   </p>
                 )
-              : result.answers.map((ans) => (
+              : responseTab === 'post'
+              ? result.answers.map((ans) => (
                   <div
                     key={ans.questionId}
-                    className="flex items-center justify-between gap-3 py-1 border-b border-slate-200/70 last:border-b-0"
+                    className="flex items-center justify-between gap-3 py-2"
                   >
-                    <span className="text-slate-700 truncate">
+                    <span className="text-slate-700 dark:text-slate-200 truncate">
                       {ans.roomName} · {ans.patientName}
                     </span>
-                    <span className="font-mono-tabular font-bold text-blue-700 shrink-0">
+                    <span className="font-mono-tabular font-bold text-emerald-700 dark:text-emerald-300 shrink-0">
                       Option {ans.selectedOption}
                     </span>
                   </div>
-                ))}
+                ))
+              : (
+                <>
+                  {surveyMean !== null && (
+                    <div className="flex items-center justify-between gap-3 py-2 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                      <span>Part IV Mean Rating ({surveyResponses.length} items)</span>
+                      <span className="font-mono-tabular text-emerald-700 dark:text-emerald-300">{surveyMean.toFixed(2)} / 5.00</span>
+                    </div>
+                  )}
+                  {surveyResponses.map((ans) => (
+                    <div
+                      key={ans.questionId}
+                      className="flex items-center justify-between gap-3 py-2"
+                    >
+                      <span className="text-slate-700 dark:text-slate-200 truncate">
+                        #{ans.itemNumber} · {ans.sectionTitle}
+                      </span>
+                      <span className="font-mono-tabular font-bold text-emerald-700 dark:text-emerald-300 shrink-0">
+                        {ans.rating}/5 · {ans.ratingLabel}
+                      </span>
+                    </div>
+                  ))}
+                </>
+              )}
           </div>
         </div>
 
-        <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 mb-4 flex items-center gap-2 text-[11px] text-slate-600">
-          <Lock className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+        <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-300 mb-4">
+          <Lock className="w-3.5 h-3.5 text-slate-400 shrink-0" />
           <span>
             Data export, editing, SVG report downloads, and raw record copying are restricted to administrators.
           </span>
@@ -231,7 +280,7 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
         <button
           type="button"
           onClick={onRestart}
-          className="w-full flex items-center justify-center gap-2 rounded-xl bg-blue-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-blue-700 transition-colors whitespace-nowrap"
+          className="tactile-tile w-full min-h-[46px] flex items-center justify-center gap-2 rounded-2xl bg-[#6D28D9] border-b-[3px] border-[#4C1D95] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#5B21B6] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6D28D9] focus-visible:ring-offset-2"
         >
           <RotateCcw className="w-4 h-4 shrink-0" />
           <span>Start New Session</span>

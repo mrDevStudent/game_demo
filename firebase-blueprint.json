@@ -160,6 +160,10 @@
           "type": "number",
           "description": "Pre-Simulation 20-item completion duration in milliseconds."
         },
+        "surveyDurationMs": {
+          "type": "number",
+          "description": "Part IV Survey Questionnaire completion duration in milliseconds."
+        },
         "totalAnswered": {
           "type": "number",
           "description": "Total Post-Simulation room questionnaires answered (0 while pre_completed, 20 on completion)."
@@ -175,6 +179,10 @@
         "answers": {
           "type": "array",
           "description": "List of 20 recorded Post-Simulation area questionnaire responses (A/B/C/D)."
+        },
+        "surveyResponses": {
+          "type": "array",
+          "description": "List of 20 recorded Part IV Survey Questionnaire Likert ratings (1-5 across CE, RO, AC, AE)."
         },
         "moveTimeMs": {
           "type": "number",

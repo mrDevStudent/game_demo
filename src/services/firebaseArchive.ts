@@ -12,13 +12,16 @@ import {
   doc,
   getDoc,
   getDocFromServer,
+  getDocs,
   getFirestore,
+  limit,
   onSnapshot,
   orderBy,
   query,
   serverTimestamp,
   setDoc,
   Timestamp,
+  where,
   writeBatch,
 } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
@@ -26,6 +29,7 @@ import {
   ArchiveStatus,
   AvatarGender,
   GenderOption,
+  Part4SurveyAnswer,
   ParticipantAccount,
   PreSimulationAnswer,
   PreSimulationResult,
@@ -46,6 +50,7 @@ export const auth = getAuth(app);
 export const ADMIN_EMAILS: readonly string[] = [
   'boringassworld@gmail.com',
   'emmanuelroberttenorio@gmail.com',
+  'tenoriovenusirish@gmail.com',
 ];
 const COLLECTION_NAME = 'questSubmissions';
 const ACCOUNTS_COLLECTION = 'participantAccounts';
@@ -314,6 +319,34 @@ function toMillis(val: unknown): number {
   return Date.now();
 }
 
+function docToParticipantAccount(
+  data: Record<string, unknown>,
+  fallbackKey: string
+): ParticipantAccount {
+  const demo = (data.demographics ?? {}) as Record<string, unknown>;
+  return {
+    accountKey: String(data.accountKey ?? fallbackKey),
+    participant: String(data.participant ?? ''),
+    submissionId: String(data.submissionId ?? ''),
+    demographics: {
+      name: String(demo.name ?? ''),
+      age: Number(demo.age ?? 18),
+      gender: normalizeGender(demo.gender),
+      genderOther: String(demo.genderOther ?? ''),
+      section: String(demo.section ?? ''),
+      consented: Boolean(demo.consented),
+      consentTimestamp: String(demo.consentTimestamp ?? ''),
+    },
+    character: data.character === 'male' ? 'male' : 'female',
+    preScorePercent: Number(data.preScorePercent ?? 0),
+    preAnsweredCount: Number(data.preAnsweredCount ?? 20),
+    preDurationMs: Number(data.preDurationMs ?? 0),
+    postCompleted: Boolean(data.postCompleted),
+    createdAtMs: toMillis(data.createdAt),
+    updatedAtMs: toMillis(data.updatedAt),
+  };
+}
+
 export async function lookupParticipantAccount(name: string): Promise<ParticipantAccount | null> {
   const normalized = normalizeParticipantName(name);
   if (!normalized) return null;
@@ -322,31 +355,29 @@ export async function lookupParticipantAccount(name: string): Promise<Participan
   try {
     const snap = await getDoc(doc(db, ACCOUNTS_COLLECTION, accountKey));
     if (!snap.exists()) return null;
-    const data = snap.data();
-    const demo = (data.demographics ?? {}) as Record<string, unknown>;
-    return {
-      accountKey: String(data.accountKey ?? accountKey),
-      participant: String(data.participant ?? ''),
-      submissionId: String(data.submissionId ?? ''),
-      demographics: {
-        name: String(demo.name ?? ''),
-        age: Number(demo.age ?? 18),
-        gender: normalizeGender(demo.gender),
-        genderOther: String(demo.genderOther ?? ''),
-        section: String(demo.section ?? ''),
-        consented: Boolean(demo.consented),
-        consentTimestamp: String(demo.consentTimestamp ?? ''),
-      },
-      character: data.character === 'male' ? 'male' : 'female',
-      preScorePercent: Number(data.preScorePercent ?? 0),
-      preAnsweredCount: Number(data.preAnsweredCount ?? 20),
-      preDurationMs: Number(data.preDurationMs ?? 0),
-      postCompleted: Boolean(data.postCompleted),
-      createdAtMs: toMillis(data.createdAt),
-      updatedAtMs: toMillis(data.updatedAt),
-    };
+    return docToParticipantAccount(snap.data(), accountKey);
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
+  }
+}
+
+export async function listParticipantAccounts(): Promise<ParticipantAccount[]> {
+  const q = query(
+    collection(db, ACCOUNTS_COLLECTION),
+    where('preAnsweredCount', '==', 20),
+    limit(1000)
+  );
+  try {
+    const snapshot = await getDocs(q);
+    return snapshot.docs
+      .map((d) => docToParticipantAccount(d.data(), d.id))
+      .sort((a, b) =>
+        a.demographics.name.localeCompare(b.demographics.name, undefined, {
+          sensitivity: 'base',
+        })
+      );
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, ACCOUNTS_COLLECTION);
   }
 }
 
@@ -428,6 +459,11 @@ export async function savePostSimulationForAccount(
 ): Promise<string> {
   const path = `${COLLECTION_NAME}/${account.submissionId}`;
   const avatar: AvatarGender = result.character === 'male' ? 'male' : 'female';
+  const cleanSurveyDuration = Math.min(
+    7200000,
+    Math.max(0, Math.round(result.surveyDurationMs ?? 0))
+  );
+  const cleanSurveyResponses = (result.surveyResponses ?? []).slice(0, 20);
 
   const batch = writeBatch(db);
 
@@ -435,9 +471,11 @@ export async function savePostSimulationForAccount(
     stageStatus: 'completed' as SubmissionStageStatus,
     character: avatar,
     durationMs: Math.min(7200000, Math.max(0, Math.round(result.durationMs))),
+    surveyDurationMs: cleanSurveyDuration,
     totalAnswered: 20,
     roomOrder: result.roomOrder.slice(0, 4),
     answers: result.answers.slice(0, 20),
+    surveyResponses: cleanSurveyResponses,
     moveTimeMs: Math.min(7200000, Math.max(0, Math.round(result.moveTimeMs))),
     events: result.events.slice(0, 500),
     samples: downsampleSpatialSamples(result.samples),
@@ -487,10 +525,15 @@ export function subscribeArchiveRecords(
           character: data.character === 'male' ? 'male' : 'female',
           durationMs: Number(data.durationMs ?? 0),
           preDurationMs: Number(data.preDurationMs ?? 0),
+          surveyDurationMs:
+            typeof data.surveyDurationMs === 'number' ? data.surveyDurationMs : undefined,
           totalAnswered: Number(data.totalAnswered ?? 0),
           roomOrder: (Array.isArray(data.roomOrder) ? data.roomOrder : []) as RoomId[],
           preAnswers: (Array.isArray(data.preAnswers) ? data.preAnswers : []) as PreSimulationAnswer[],
           answers: (Array.isArray(data.answers) ? data.answers : []) as QuestionnaireAnswer[],
+          surveyResponses: (Array.isArray(data.surveyResponses)
+            ? data.surveyResponses
+            : []) as Part4SurveyAnswer[],
           moveTimeMs: Number(data.moveTimeMs ?? 0),
           events: (Array.isArray(data.events) ? data.events : []) as TelemetryEvent[],
           samples: (Array.isArray(data.samples) ? data.samples : []) as SpatialSample[],
@@ -520,6 +563,7 @@ export async function updateArchiveRecord(
     character: AvatarGender;
     preAnswers?: PreSimulationAnswer[];
     answers: QuestionnaireAnswer[];
+    surveyResponses?: Part4SurveyAnswer[];
     archiveStatus: ArchiveStatus;
     adminNotes: string;
     accountKey?: string;
@@ -554,6 +598,9 @@ export async function updateArchiveRecord(
 
   if (updates.preAnswers && updates.preAnswers.length > 0) {
     payload.preAnswers = updates.preAnswers;
+  }
+  if (updates.surveyResponses && updates.surveyResponses.length > 0) {
+    payload.surveyResponses = updates.surveyResponses;
   }
 
   const batch = writeBatch(db);
