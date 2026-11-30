@@ -165,6 +165,11 @@ export function subscribeSimulationMode(
       } else {
         const data = snap.data();
         const stage: SimulationStage = data.activeStage === 'post' ? 'post' : 'pre';
+        try {
+          window.localStorage.setItem('campus_quest_stage_mode_v1', stage);
+        } catch {
+          // Ignore storage error
+        }
         onUpdate(stage, {
           updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : undefined,
           updatedAtMs: data.updatedAt ? toMillis(data.updatedAt) : undefined,
@@ -173,7 +178,15 @@ export function subscribeSimulationMode(
       onReady?.();
     },
     () => {
-      onUpdate('pre');
+      let cached: SimulationStage = 'pre';
+      try {
+        if (window.localStorage.getItem('campus_quest_stage_mode_v1') === 'post') {
+          cached = 'post';
+        }
+      } catch {
+        // Ignore storage error
+      }
+      onUpdate(cached);
       onReady?.();
     }
   );

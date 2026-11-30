@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { CheckCircle2, CloudUpload, Lock, RefreshCw, RotateCcw } from 'lucide-react';
+import { CheckCircle2, CloudUpload, Lock, RefreshCw, RotateCcw, WifiOff } from 'lucide-react';
 import {
   calculatePostScorePercent,
   calculatePreScorePercent,
@@ -10,7 +10,7 @@ import { formatGenderDisplay, QuestResult } from '../types';
 
 interface CompletionSummaryProps {
   result: QuestResult;
-  archiveState: 'saving' | 'saved' | 'error';
+  archiveState: 'saving' | 'saved' | 'offline_queued' | 'error';
   archiveError: string | null;
   onRetryArchive: () => void;
   onRestart: () => void;
@@ -78,6 +78,20 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
                 <CheckCircle2 className="w-4 h-4 shrink-0" />
                 <span>Archived to Researcher Database</span>
               </span>
+            )}
+            {archiveState === 'offline_queued' && (
+              <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-500/30 px-3 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-200">
+                <WifiOff className="w-3.5 h-3.5 shrink-0" />
+                <span>Saved locally on this device · Auto-syncs when internet returns</span>
+                <button
+                  type="button"
+                  onClick={onRetryArchive}
+                  className="inline-flex items-center gap-1 font-semibold underline hover:text-amber-950 dark:hover:text-white"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>Sync Now</span>
+                </button>
+              </div>
             )}
             {archiveState === 'error' && (
               <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-transparent dark:border-rose-500/30 px-3 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-200">

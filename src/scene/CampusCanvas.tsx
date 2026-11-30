@@ -37,6 +37,7 @@ import {
   SimulationStage,
   TelemetryEvent,
 } from '../types';
+import { CanvasProgressSnapshot } from '../services/offlineSafetyNet';
 
 interface CharacterRig {
   group: THREE.Group;
@@ -74,6 +75,7 @@ interface CampusCanvasProps {
   >;
   leaveRoomRef: React.MutableRefObject<(() => void) | null>;
   retryModelsRef?: React.MutableRefObject<(() => void) | null>;
+  restoreProgressRef?: React.MutableRefObject<CanvasProgressSnapshot | null>;
   onModelsLoaded: () => void;
   onModelsError: (err: string) => void;
   onRoomProgressChange: (rooms: RoomProgress[]) => void;
@@ -85,6 +87,7 @@ interface CampusCanvasProps {
   onTimerTick: (elapsedMs: number) => void;
   onToast: (message: string) => void;
   onPickupSfx: () => void;
+  onProgressSnapshot?: (snapshot: CanvasProgressSnapshot) => void;
   onPreSimComplete: (answers: PreSimulationAnswer[], durationMs: number) => void;
   onQuestComplete: (result: QuestResult) => void;
 }
@@ -328,6 +331,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
   submitAnswerRef,
   leaveRoomRef,
   retryModelsRef,
+  restoreProgressRef,
   onModelsLoaded,
   onModelsError,
   onRoomProgressChange,
@@ -336,6 +340,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
   onTimerTick,
   onToast,
   onPickupSfx,
+  onProgressSnapshot,
   onPreSimComplete,
   onQuestComplete,
 }) => {
@@ -355,6 +360,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
     onTimerTick,
     onToast,
     onPickupSfx,
+    onProgressSnapshot,
     onPreSimComplete,
     onQuestComplete,
   });
@@ -372,6 +378,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
     onTimerTick,
     onToast,
     onPickupSfx,
+    onProgressSnapshot,
     onPreSimComplete,
     onQuestComplete,
   };
@@ -755,6 +762,27 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
       callbacksRef.current.onRoomProgressChange(progress);
     };
 
+    let lastSnapshotEmitPerf = 0;
+    const emitProgressSnapshot = (stage: SimulationStage, nowPerf: number) => {
+      const stageStart = stage === 'pre' ? telemetry.preStartPerf : telemetry.questStartPerf;
+      const elapsedMs = stageStart > 0 ? Math.max(0, Math.round(nowPerf - stageStart)) : 0;
+      lastSnapshotEmitPerf = nowPerf;
+      callbacksRef.current.onProgressSnapshot?.({
+        stage,
+        answeredByRoom: {
+          classroom: [...answeredByRoom.classroom],
+          library: [...answeredByRoom.library],
+          canteen: [...answeredByRoom.canteen],
+          principal: [...answeredByRoom.principal],
+        },
+        roomOrder: [...roomOrder],
+        elapsedMs,
+        moveTimeMs: Math.round(telemetry.moveTimeSec * 1000),
+        events: [...telemetry.events],
+        samples: [...telemetry.samples],
+      });
+    };
+
     const clearRoomNpcs = () => {
       roomNpcs.forEach((npc) => {
         npc.anim.dispose();
@@ -1006,6 +1034,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
       callbacksRef.current.onPickupSfx();
       callbacksRef.current.onActiveQuestionChange(null, null);
       emitRoomProgress(stage);
+      emitProgressSnapshot(stage, nowPerf);
 
       npc.state = 'acknowledging';
       npc.ackRemaining = 0.55;
@@ -1178,30 +1207,46 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
       scene.background = outdoorSky;
       scene.fog = createOutdoorFog();
 
-      answeredByRoom.classroom = [];
-      answeredByRoom.library = [];
-      answeredByRoom.canteen = [];
-      answeredByRoom.principal = [];
-      roomOrder.length = 0;
+      const restored =
+        restoreProgressRef?.current && restoreProgressRef.current.stage === stage
+          ? restoreProgressRef.current
+          : null;
+      if (restored && restoreProgressRef) {
+        restoreProgressRef.current = null;
+      }
 
+      answeredByRoom.classroom = restored ? [...(restored.answeredByRoom.classroom ?? [])] : [];
+      answeredByRoom.library = restored ? [...(restored.answeredByRoom.library ?? [])] : [];
+      answeredByRoom.canteen = restored ? [...(restored.answeredByRoom.canteen ?? [])] : [];
+      answeredByRoom.principal = restored ? [...(restored.answeredByRoom.principal ?? [])] : [];
+      roomOrder.length = 0;
+      if (restored?.roomOrder) {
+        roomOrder.push(...restored.roomOrder);
+      }
+
+      const restoredElapsedMs = restored ? Math.max(0, restored.elapsedMs) : 0;
       telemetry.completed = false;
-      telemetry.nextSampleSec = 0;
-      telemetry.moveTimeSec = 0;
+      telemetry.nextSampleSec = Math.floor(restoredElapsedMs / 1000) + (restored ? 1 : 0);
+      telemetry.moveTimeSec = restored ? Math.max(0, restored.moveTimeMs / 1000) : 0;
+      if (restored?.events) {
+        telemetry.events = [...restored.events];
+      }
+
       if (stage === 'pre') {
-        telemetry.preStartPerf = nowPerf;
+        telemetry.preStartPerf = nowPerf - restoredElapsedMs;
         telemetry.events.push({
           t: Math.round(nowPerf - telemetry.t0),
-          type: 'pre_begin',
+          type: restored ? 'pre_resumed' : 'pre_begin',
           character: avatarRef.current,
           gender: demoRef.current?.gender ?? avatarRef.current,
           section: demoRef.current?.section,
         });
       } else {
-        telemetry.questStartPerf = nowPerf;
-        telemetry.samples = [];
+        telemetry.questStartPerf = nowPerf - restoredElapsedMs;
+        telemetry.samples = restored?.samples ? [...restored.samples] : [];
         telemetry.events.push({
           t: Math.round(nowPerf - telemetry.t0),
-          type: 'quest_begin',
+          type: restored ? 'quest_resumed' : 'quest_begin',
           character: avatarRef.current,
           gender: demoRef.current?.gender ?? avatarRef.current,
           section: demoRef.current?.section,
@@ -1211,7 +1256,8 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
       emitRoomProgress(stage);
       callbacksRef.current.onModeChange('outdoor', null);
       callbacksRef.current.onActiveQuestionChange(null, null);
-      callbacksRef.current.onTimerTick(0);
+      callbacksRef.current.onTimerTick(restoredElapsedMs);
+      emitProgressSnapshot(stage, nowPerf);
     };
 
     const resetSession = () => {
@@ -1439,6 +1485,9 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
             if (activeStage === 'post' && elapsedMs >= telemetry.nextSampleSec * 1000) {
               telemetry.nextSampleSec += 1;
               telemetry.samples.push([elapsedMs, +player.x.toFixed(2), +player.z.toFixed(2)]);
+            }
+            if (nowPerf - lastSnapshotEmitPerf >= 4000) {
+              emitProgressSnapshot(activeStage, nowPerf);
             }
           }
 

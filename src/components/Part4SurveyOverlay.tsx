@@ -13,18 +13,34 @@ import { LikertScore, Part4SectionId, Part4SurveyAnswer } from '../types';
 interface Part4SurveyOverlayProps {
   participantName: string;
   participantCode: string;
+  initialRatings?: Record<string, LikertScore>;
+  initialSectionIndex?: number;
+  initialElapsedMs?: number;
+  onDraftChange?: (
+    ratings: Record<string, LikertScore>,
+    sectionIndex: number,
+    elapsedMs: number
+  ) => void;
   onComplete: (responses: Part4SurveyAnswer[], durationMs: number) => void;
 }
 
 export const Part4SurveyOverlay: React.FC<Part4SurveyOverlayProps> = ({
   participantName,
   participantCode,
+  initialRatings,
+  initialSectionIndex = 0,
+  initialElapsedMs = 0,
+  onDraftChange,
   onComplete,
 }) => {
-  const [activeSectionIndex, setActiveSectionIndex] = useState(0);
-  const [ratings, setRatings] = useState<Record<string, LikertScore>>({});
+  const [activeSectionIndex, setActiveSectionIndex] = useState(
+    Math.min(PART4_SECTIONS.length - 1, Math.max(0, initialSectionIndex))
+  );
+  const [ratings, setRatings] = useState<Record<string, LikertScore>>(
+    () => initialRatings ?? {}
+  );
   const [validationError, setValidationError] = useState<string | null>(null);
-  const startedAtRef = useRef<number>(performance.now());
+  const startedAtRef = useRef<number>(performance.now() - Math.max(0, initialElapsedMs));
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
   const activeSection = PART4_SECTIONS[activeSectionIndex];
@@ -57,15 +73,23 @@ export const Part4SurveyOverlay: React.FC<Part4SurveyOverlayProps> = ({
     scrollContainerRef.current?.scrollTo({ top: 0, behavior: 'smooth' });
   };
 
+  const emitDraft = (nextRatings: Record<string, LikertScore>, nextSection: number) => {
+    const elapsedMs = Math.max(0, Math.round(performance.now() - startedAtRef.current));
+    onDraftChange?.(nextRatings, nextSection, elapsedMs);
+  };
+
   const handleRate = (questionId: string, value: LikertScore) => {
     soundEngine.playSfx('click');
-    setRatings((prev) => ({ ...prev, [questionId]: value }));
+    const nextRatings = { ...ratings, [questionId]: value };
+    setRatings(nextRatings);
+    emitDraft(nextRatings, activeSectionIndex);
     if (validationError) setValidationError(null);
   };
 
   const handleSwitchSection = (index: number) => {
     soundEngine.playSfx('click');
     setActiveSectionIndex(index);
+    emitDraft(ratings, index);
     setValidationError(null);
     scrollToTop();
   };
@@ -82,7 +106,9 @@ export const Part4SurveyOverlay: React.FC<Part4SurveyOverlayProps> = ({
     }
     soundEngine.playSfx('click');
     setValidationError(null);
-    setActiveSectionIndex((i) => Math.min(PART4_SECTIONS.length - 1, i + 1));
+    const nextIdx = Math.min(PART4_SECTIONS.length - 1, activeSectionIndex + 1);
+    setActiveSectionIndex(nextIdx);
+    emitDraft(ratings, nextIdx);
     scrollToTop();
   };
 
@@ -94,6 +120,7 @@ export const Part4SurveyOverlay: React.FC<Part4SurveyOverlayProps> = ({
       const firstSectionIdx = PART4_SECTIONS.findIndex((s) => s.id === firstMissing.sectionId);
       if (firstSectionIdx >= 0 && firstSectionIdx !== activeSectionIndex) {
         setActiveSectionIndex(firstSectionIdx);
+        emitDraft(ratings, firstSectionIdx);
         scrollToTop();
       }
       setValidationError(

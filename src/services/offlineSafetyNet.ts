@@ -1,0 +1,291 @@
+import {
+  AvatarGender,
+  DemographicsData,
+  LikertScore,
+  ParticipantAccount,
+  PreSimulationAnswer,
+  PreSimulationResult,
+  QuestionnaireAnswer,
+  QuestResult,
+  RoomId,
+  SimPhase,
+  SimulationStage,
+  TelemetryEvent,
+} from '../types';
+
+const RECOVERY_KEY = 'campus_quest_session_recovery_v1';
+const SYNC_QUEUE_KEY = 'campus_quest_pending_sync_v1';
+const ACCOUNTS_CACHE_KEY = 'campus_quest_accounts_cache_v1';
+const STAGE_MODE_CACHE_KEY = 'campus_quest_stage_mode_v1';
+
+export interface CanvasProgressSnapshot {
+  stage: SimulationStage;
+  answeredByRoom: Record<RoomId, QuestionnaireAnswer[]>;
+  roomOrder: RoomId[];
+  elapsedMs: number;
+  moveTimeMs: number;
+  events: TelemetryEvent[];
+  samples: [number, number, number][];
+}
+
+export interface SessionRecoverySnapshot {
+  version: 1;
+  savedAtMs: number;
+  phase: SimPhase;
+  activeStageMode: SimulationStage;
+  selectedAvatar: AvatarGender;
+  demographics: DemographicsData | null;
+  activeAccount: ParticipantAccount | null;
+  preAnswers: PreSimulationAnswer[];
+  preDurationMs: number;
+  preResult: PreSimulationResult | null;
+  pendingPostResult: QuestResult | null;
+  result: QuestResult | null;
+  canvasProgress: CanvasProgressSnapshot | null;
+  part4Ratings: Record<string, LikertScore>;
+  part4SectionIndex: number;
+  part4ElapsedMs: number;
+  wasOfflineDuringSession: boolean;
+}
+
+export type PendingSyncItem =
+  | {
+      id: string;
+      kind: 'pre';
+      createdAtMs: number;
+      payload: PreSimulationResult;
+    }
+  | {
+      id: string;
+      kind: 'post';
+      createdAtMs: number;
+      result: QuestResult;
+      account: ParticipantAccount;
+    };
+
+function isStorageAvailable(): boolean {
+  return typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
+}
+
+export function saveRecoverySnapshot(snapshot: SessionRecoverySnapshot): void {
+  if (!isStorageAvailable()) return;
+  try {
+    window.localStorage.setItem(RECOVERY_KEY, JSON.stringify(snapshot));
+  } catch {
+    // If storage quota is tight, strip heavy spatial samples and events while keeping answers intact
+    try {
+      const compact: SessionRecoverySnapshot = {
+        ...snapshot,
+        canvasProgress: snapshot.canvasProgress
+          ? {
+              ...snapshot.canvasProgress,
+              events: [],
+              samples: [],
+            }
+          : null,
+        pendingPostResult: snapshot.pendingPostResult
+          ? {
+              ...snapshot.pendingPostResult,
+              events: [],
+              samples: [],
+            }
+          : null,
+        result: snapshot.result
+          ? {
+              ...snapshot.result,
+              events: [],
+              samples: [],
+            }
+          : null,
+      };
+      window.localStorage.setItem(RECOVERY_KEY, JSON.stringify(compact));
+    } catch {
+      // Ignore unrecoverable storage quota errors
+    }
+  }
+}
+
+export function loadRecoverySnapshot(): SessionRecoverySnapshot | null {
+  if (!isStorageAvailable()) return null;
+  try {
+    const raw = window.localStorage.getItem(RECOVERY_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SessionRecoverySnapshot>;
+    if (!parsed || parsed.version !== 1 || !parsed.phase) return null;
+    return parsed as SessionRecoverySnapshot;
+  } catch {
+    return null;
+  }
+}
+
+export function clearRecoverySnapshot(): void {
+  if (!isStorageAvailable()) return;
+  try {
+    window.localStorage.removeItem(RECOVERY_KEY);
+  } catch {
+    // Ignore
+  }
+}
+
+export function hasResumableProgress(snapshot: SessionRecoverySnapshot | null): boolean {
+  if (!snapshot) return false;
+  if (snapshot.phase === 'landing') return false;
+  return Boolean(snapshot.demographics || snapshot.activeAccount || snapshot.preResult || snapshot.result);
+}
+
+export function countRecoveryProgress(snapshot: SessionRecoverySnapshot): {
+  answered: number;
+  total: number;
+  stageLabel: string;
+} {
+  if (snapshot.phase === 'part4_survey') {
+    return {
+      answered: Object.keys(snapshot.part4Ratings ?? {}).length,
+      total: 20,
+      stageLabel: 'Part IV Survey',
+    };
+  }
+  if (snapshot.phase === 'pre_complete') {
+    return {
+      answered: snapshot.preResult?.preAnswers.length ?? 20,
+      total: 20,
+      stageLabel: 'Pre-Simulation Complete',
+    };
+  }
+  if (snapshot.phase === 'complete') {
+    return {
+      answered: 20,
+      total: 20,
+      stageLabel: 'Simulation Complete',
+    };
+  }
+  const byRoom = snapshot.canvasProgress?.answeredByRoom;
+  const answered = byRoom
+    ? (byRoom.classroom?.length ?? 0) +
+      (byRoom.library?.length ?? 0) +
+      (byRoom.canteen?.length ?? 0) +
+      (byRoom.principal?.length ?? 0)
+    : 0;
+  const stageLabel =
+    snapshot.phase === 'pre_briefing' || snapshot.phase === 'pre_playing'
+      ? 'Pre-Simulation'
+      : 'Post-Simulation';
+  return { answered, total: 20, stageLabel };
+}
+
+export function loadPendingSyncQueue(): PendingSyncItem[] {
+  if (!isStorageAvailable()) return [];
+  try {
+    const raw = window.localStorage.getItem(SYNC_QUEUE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as PendingSyncItem[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function enqueuePendingSync(item: PendingSyncItem): void {
+  if (!isStorageAvailable()) return;
+  try {
+    const existing = loadPendingSyncQueue().filter((x) => x.id !== item.id);
+    existing.push(item);
+    window.localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(existing));
+  } catch {
+    // Ignore storage error
+  }
+}
+
+export function removePendingSyncItem(id: string): void {
+  if (!isStorageAvailable()) return;
+  try {
+    const filtered = loadPendingSyncQueue().filter((x) => x.id !== id);
+    if (filtered.length === 0) {
+      window.localStorage.removeItem(SYNC_QUEUE_KEY);
+    } else {
+      window.localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(filtered));
+    }
+  } catch {
+    // Ignore
+  }
+}
+
+export function loadCachedAccounts(): ParticipantAccount[] {
+  if (!isStorageAvailable()) return [];
+  try {
+    const raw = window.localStorage.getItem(ACCOUNTS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? (parsed as ParticipantAccount[]) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCachedAccounts(accounts: ParticipantAccount[]): void {
+  if (!isStorageAvailable()) return;
+  try {
+    const merged = mergeAccounts(loadCachedAccounts(), accounts);
+    window.localStorage.setItem(ACCOUNTS_CACHE_KEY, JSON.stringify(merged));
+  } catch {
+    // Ignore
+  }
+}
+
+export function upsertCachedAccount(account: ParticipantAccount): void {
+  if (!isStorageAvailable()) return;
+  try {
+    const existing = loadCachedAccounts().filter((a) => a.accountKey !== account.accountKey);
+    existing.push(account);
+    existing.sort((a, b) =>
+      a.demographics.name.localeCompare(b.demographics.name, undefined, { sensitivity: 'base' })
+    );
+    window.localStorage.setItem(ACCOUNTS_CACHE_KEY, JSON.stringify(existing));
+  } catch {
+    // Ignore
+  }
+}
+
+export function mergeAccounts(
+  localList: ParticipantAccount[],
+  remoteList: ParticipantAccount[]
+): ParticipantAccount[] {
+  const map = new Map<string, ParticipantAccount>();
+  for (const item of localList) {
+    map.set(item.accountKey, item);
+  }
+  for (const item of remoteList) {
+    const prev = map.get(item.accountKey);
+    if (!prev) {
+      map.set(item.accountKey, item);
+    } else {
+      // Preserve postCompleted if either source already completed it locally
+      map.set(item.accountKey, {
+        ...item,
+        postCompleted: item.postCompleted || prev.postCompleted,
+      });
+    }
+  }
+  return Array.from(map.values()).sort((a, b) =>
+    a.demographics.name.localeCompare(b.demographics.name, undefined, { sensitivity: 'base' })
+  );
+}
+
+export function saveCachedStageMode(stage: SimulationStage): void {
+  if (!isStorageAvailable()) return;
+  try {
+    window.localStorage.setItem(STAGE_MODE_CACHE_KEY, stage);
+  } catch {
+    // Ignore
+  }
+}
+
+export function loadCachedStageMode(): SimulationStage | null {
+  if (!isStorageAvailable()) return null;
+  try {
+    const val = window.localStorage.getItem(STAGE_MODE_CACHE_KEY);
+    return val === 'post' ? 'post' : val === 'pre' ? 'pre' : null;
+  } catch {
+    return null;
+  }
+}

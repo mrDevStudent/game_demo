@@ -22,6 +22,7 @@ import { QuestionnaireOverlay } from './components/QuestionnaireOverlay';
 import { Part4SurveyOverlay } from './components/Part4SurveyOverlay';
 import { CompletionSummary } from './components/CompletionSummary';
 import { AdminDashboard } from './components/AdminDashboard';
+import { SessionRecoveryOverlay } from './components/SessionRecoveryOverlay';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import {
   computeParticipantAccountKey,
@@ -32,6 +33,23 @@ import {
   SimulationModeMeta,
   subscribeSimulationMode,
 } from './services/firebaseArchive';
+import {
+  CanvasProgressSnapshot,
+  clearRecoverySnapshot,
+  enqueuePendingSync,
+  hasResumableProgress,
+  loadCachedAccounts,
+  loadCachedStageMode,
+  loadPendingSyncQueue,
+  loadRecoverySnapshot,
+  mergeAccounts,
+  removePendingSyncItem,
+  saveCachedAccounts,
+  saveCachedStageMode,
+  saveRecoverySnapshot,
+  SessionRecoverySnapshot,
+  upsertCachedAccount,
+} from './services/offlineSafetyNet';
 import { soundEngine } from './audio/soundEngine';
 import {
   calculatePreScorePercent,
@@ -42,6 +60,7 @@ import {
   AvatarGender,
   CampusMode,
   DemographicsData,
+  LikertScore,
   OptionLetter,
   Part4SurveyAnswer,
   ParticipantAccount,
@@ -62,7 +81,9 @@ function generateParticipantCode(): string {
 
 export default function App() {
   const [phase, setPhase] = useState<SimPhase>('landing');
-  const [activeStageMode, setActiveStageMode] = useState<SimulationStage>('pre');
+  const [activeStageMode, setActiveStageMode] = useState<SimulationStage>(
+    () => loadCachedStageMode() ?? 'pre'
+  );
   const [stageModeMeta, setStageModeMeta] = useState<SimulationModeMeta | undefined>(undefined);
   const [stageConfigReady, setStageConfigReady] = useState(false);
 
@@ -89,9 +110,32 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [pendingPostResult, setPendingPostResult] = useState<QuestResult | null>(null);
   const [result, setResult] = useState<QuestResult | null>(null);
-  const [archiveState, setArchiveState] = useState<'saving' | 'saved' | 'error'>('saving');
+  const [archiveState, setArchiveState] = useState<'saving' | 'saved' | 'offline_queued' | 'error'>(
+    'saving'
+  );
   const [archiveError, setArchiveError] = useState<string | null>(null);
   const [adminOpen, setAdminOpen] = useState(false);
+
+  const [isOnline, setIsOnline] = useState<boolean>(() =>
+    typeof navigator !== 'undefined' ? navigator.onLine : true
+  );
+  const [pendingSyncCount, setPendingSyncCount] = useState<number>(
+    () => loadPendingSyncQueue().length
+  );
+  const [recoveryPrompt, setRecoveryPrompt] = useState<{
+    mode: 'startup_recovery' | 'connection_interrupted';
+    snapshot: SessionRecoverySnapshot;
+  } | null>(() => {
+    const saved = loadRecoverySnapshot();
+    return hasResumableProgress(saved) && saved
+      ? { mode: 'startup_recovery', snapshot: saved }
+      : null;
+  });
+  const [part4InitialDraft, setPart4InitialDraft] = useState<{
+    ratings: Record<string, LikertScore>;
+    sectionIndex: number;
+    elapsedMs: number;
+  }>({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
 
   const [sessionResetKey, setSessionResetKey] = useState(0);
   const [muted, setMuted] = useState(false);
@@ -123,6 +167,15 @@ export default function App() {
 
   const joystickRef = useRef<JoystickInput>({ active: false, x: 0, y: 0 });
   const controlsFrameRef = useRef<HTMLDivElement | null>(null);
+  const restoreProgressRef = useRef<CanvasProgressSnapshot | null>(null);
+  const canvasProgressRef = useRef<CanvasProgressSnapshot | null>(null);
+  const part4DraftRef = useRef<{
+    ratings: Record<string, LikertScore>;
+    sectionIndex: number;
+    elapsedMs: number;
+  }>({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
+  const wasOfflineDuringSessionRef = useRef(false);
+  const flushingSyncRef = useRef(false);
   const submitAnswerRef = useRef<
     ((option: OptionLetter, responseTimeMsOverride?: number) => void) | null
   >(null);
@@ -210,6 +263,7 @@ export default function App() {
     const unsub = subscribeSimulationMode(
       (stage, meta) => {
         setActiveStageMode(stage);
+        saveCachedStageMode(stage);
         setStageModeMeta(meta);
       },
       () => {
@@ -218,6 +272,132 @@ export default function App() {
     );
     return unsub;
   }, []);
+
+  const buildCurrentSnapshot = useCallback((): SessionRecoverySnapshot => {
+    return {
+      version: 1,
+      savedAtMs: Date.now(),
+      phase,
+      activeStageMode,
+      selectedAvatar,
+      demographics,
+      activeAccount,
+      preAnswers,
+      preDurationMs,
+      preResult,
+      pendingPostResult,
+      result,
+      canvasProgress: canvasProgressRef.current,
+      part4Ratings: part4DraftRef.current.ratings,
+      part4SectionIndex: part4DraftRef.current.sectionIndex,
+      part4ElapsedMs: part4DraftRef.current.elapsedMs,
+      wasOfflineDuringSession: wasOfflineDuringSessionRef.current,
+    };
+  }, [
+    activeAccount,
+    activeStageMode,
+    demographics,
+    pendingPostResult,
+    phase,
+    preAnswers,
+    preDurationMs,
+    preResult,
+    result,
+    selectedAvatar,
+  ]);
+
+  // Continuously save recovery checkpoint whenever session state changes
+  useEffect(() => {
+    if (phase === 'landing') return;
+    if (!demographics && !activeAccount && !preResult && !result) return;
+    saveRecoverySnapshot(buildCurrentSnapshot());
+  }, [activeAccount, buildCurrentSnapshot, demographics, phase, preResult, result]);
+
+  const flushPendingSyncQueue = useCallback(async () => {
+    if (flushingSyncRef.current) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    const queue = loadPendingSyncQueue();
+    if (queue.length === 0) {
+      setPendingSyncCount(0);
+      return;
+    }
+
+    flushingSyncRef.current = true;
+    let syncedCount = 0;
+    const syncedIds = new Set<string>();
+    try {
+      for (const item of queue) {
+        try {
+          if (item.kind === 'pre') {
+            await savePreSimulationAccount(item.payload);
+          } else {
+            await savePostSimulationForAccount(item.result, item.account);
+          }
+          removePendingSyncItem(item.id);
+          syncedIds.add(item.id);
+          syncedCount += 1;
+        } catch {
+          // Keep remaining item queued until connectivity stabilizes
+        }
+      }
+    } finally {
+      flushingSyncRef.current = false;
+      const remaining = loadPendingSyncQueue();
+      setPendingSyncCount(remaining.length);
+      if (syncedCount > 0) {
+        if (
+          (preResult && syncedIds.has(preResult.submissionId)) ||
+          (result &&
+            syncedIds.has(
+              result.submissionId ?? activeAccount?.submissionId ?? `post_${result.participant}`
+            ))
+        ) {
+          setArchiveState('saved');
+          setArchiveError(null);
+        }
+        showToast(
+          `Connection restored · Synced ${syncedCount} offline record${syncedCount > 1 ? 's' : ''}`
+        );
+      }
+    }
+  }, [activeAccount?.submissionId, preResult, result, showToast]);
+
+  useEffect(() => {
+    if (typeof navigator === 'undefined' || navigator.onLine) {
+      void flushPendingSyncQueue();
+    }
+  }, [flushPendingSyncQueue]);
+
+  useEffect(() => {
+    const onOffline = () => {
+      setIsOnline(false);
+      if (phase !== 'landing') {
+        wasOfflineDuringSessionRef.current = true;
+        const snap = buildCurrentSnapshot();
+        saveRecoverySnapshot(snap);
+        setRecoveryPrompt((prev) =>
+          prev?.mode === 'startup_recovery'
+            ? prev
+            : { mode: 'connection_interrupted', snapshot: snap }
+        );
+      }
+    };
+
+    const onOnline = () => {
+      setIsOnline(true);
+      void flushPendingSyncQueue();
+      if (phase !== 'landing' && wasOfflineDuringSessionRef.current) {
+        showToast('Internet restored · Participant progress preserved');
+      }
+    };
+
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
+    return () => {
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [buildCurrentSnapshot, flushPendingSyncQueue, phase, showToast]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -314,6 +494,11 @@ export default function App() {
   const handleDemographicsSubmit = useCallback((data: DemographicsData) => {
     soundEngine.playSfx('click');
     soundEngine.startMusic();
+    canvasProgressRef.current = null;
+    restoreProgressRef.current = null;
+    part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
+    setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
+    wasOfflineDuringSessionRef.current = false;
     setActiveAccount(null);
     setPreResult(null);
     setDemographics(data);
@@ -324,6 +509,11 @@ export default function App() {
   const handleResumePostAccount = useCallback((account: ParticipantAccount) => {
     soundEngine.playSfx('click');
     soundEngine.startMusic();
+    canvasProgressRef.current = null;
+    restoreProgressRef.current = null;
+    part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
+    setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
+    wasOfflineDuringSessionRef.current = false;
     setActiveAccount(account);
     setPreAnswers([]);
     setPreDurationMs(account.preDurationMs);
@@ -343,14 +533,54 @@ export default function App() {
   }, []);
 
   const persistPreSimulation = useCallback(async (payload: PreSimulationResult) => {
+    upsertCachedAccount({
+      accountKey: payload.accountKey,
+      participant: payload.participant,
+      submissionId: payload.submissionId,
+      demographics: payload.demographics,
+      character: payload.character,
+      preScorePercent: payload.preScorePercent,
+      preAnsweredCount: payload.preAnswers.length,
+      preDurationMs: payload.preDurationMs,
+      postCompleted: false,
+      createdAtMs: Date.now(),
+      updatedAtMs: Date.now(),
+    });
+
     setArchiveState('saving');
     setArchiveError(null);
+
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      enqueuePendingSync({
+        id: payload.submissionId,
+        kind: 'pre',
+        createdAtMs: Date.now(),
+        payload,
+      });
+      setPendingSyncCount(loadPendingSyncQueue().length);
+      setArchiveState('offline_queued');
+      return;
+    }
+
     try {
       await savePreSimulationAccount(payload);
+      removePendingSyncItem(payload.submissionId);
+      setPendingSyncCount(loadPendingSyncQueue().length);
       setArchiveState('saved');
     } catch (err) {
-      setArchiveState('error');
-      setArchiveError(err instanceof Error ? 'Save failed' : 'Save failed');
+      enqueuePendingSync({
+        id: payload.submissionId,
+        kind: 'pre',
+        createdAtMs: Date.now(),
+        payload,
+      });
+      setPendingSyncCount(loadPendingSyncQueue().length);
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        setArchiveState('offline_queued');
+      } else {
+        setArchiveState('offline_queued');
+        setArchiveError(err instanceof Error ? err.message : 'Save queued locally');
+      }
     }
   }, []);
 
@@ -358,6 +588,8 @@ export default function App() {
     async (answers: PreSimulationAnswer[], durationMs: number) => {
       soundEngine.playSfx('complete');
       soundEngine.softenMusic();
+      canvasProgressRef.current = null;
+      restoreProgressRef.current = null;
       setPreAnswers(answers);
       setPreDurationMs(durationMs);
       setActiveQuestion(null);
@@ -445,14 +677,46 @@ export default function App() {
 
   const persistPostResult = useCallback(
     async (questResult: QuestResult, account: ParticipantAccount) => {
+      const syncId = account.submissionId || `post_${account.accountKey}`;
+      upsertCachedAccount({
+        ...account,
+        character: questResult.character,
+        postCompleted: true,
+        updatedAtMs: Date.now(),
+      });
+
       setArchiveState('saving');
       setArchiveError(null);
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        enqueuePendingSync({
+          id: syncId,
+          kind: 'post',
+          createdAtMs: Date.now(),
+          result: questResult,
+          account,
+        });
+        setPendingSyncCount(loadPendingSyncQueue().length);
+        setArchiveState('offline_queued');
+        return;
+      }
+
       try {
         await savePostSimulationForAccount(questResult, account);
+        removePendingSyncItem(syncId);
+        setPendingSyncCount(loadPendingSyncQueue().length);
         setArchiveState('saved');
       } catch (err) {
-        setArchiveState('error');
-        setArchiveError(err instanceof Error ? 'Save failed' : 'Save failed');
+        enqueuePendingSync({
+          id: syncId,
+          kind: 'post',
+          createdAtMs: Date.now(),
+          result: questResult,
+          account,
+        });
+        setPendingSyncCount(loadPendingSyncQueue().length);
+        setArchiveState('offline_queued');
+        setArchiveError(err instanceof Error ? err.message : 'Save queued locally');
       }
     },
     []
@@ -462,6 +726,10 @@ export default function App() {
     (questResult: QuestResult) => {
       soundEngine.playSfx('click');
       soundEngine.softenMusic();
+      canvasProgressRef.current = null;
+      restoreProgressRef.current = null;
+      part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
+      setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
       const account = activeAccount;
       const mergedResult: QuestResult = {
         ...questResult,
@@ -486,6 +754,8 @@ export default function App() {
       if (!pendingPostResult) return;
       soundEngine.playSfx('complete');
       soundEngine.softenMusic();
+      part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
+      setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
       const finalResult: QuestResult = {
         ...pendingPostResult,
         surveyResponses,
@@ -504,6 +774,13 @@ export default function App() {
 
   const resetToLanding = useCallback(() => {
     soundEngine.playSfx('click');
+    clearRecoverySnapshot();
+    canvasProgressRef.current = null;
+    restoreProgressRef.current = null;
+    part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
+    setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
+    wasOfflineDuringSessionRef.current = false;
+    setRecoveryPrompt(null);
     setPendingPostResult(null);
     setResult(null);
     setPreResult(null);
@@ -520,6 +797,190 @@ export default function App() {
     setSessionResetKey((k) => k + 1);
     setPhase('landing');
   }, []);
+
+  const handleProgressSnapshot = useCallback(
+    (snap: CanvasProgressSnapshot) => {
+      canvasProgressRef.current = snap;
+      if (phase === 'pre_playing' || phase === 'post_playing') {
+        saveRecoverySnapshot({
+          version: 1,
+          savedAtMs: Date.now(),
+          phase,
+          activeStageMode,
+          selectedAvatar,
+          demographics,
+          activeAccount,
+          preAnswers,
+          preDurationMs,
+          preResult,
+          pendingPostResult,
+          result,
+          canvasProgress: snap,
+          part4Ratings: part4DraftRef.current.ratings,
+          part4SectionIndex: part4DraftRef.current.sectionIndex,
+          part4ElapsedMs: part4DraftRef.current.elapsedMs,
+          wasOfflineDuringSession: wasOfflineDuringSessionRef.current,
+        });
+      }
+    },
+    [
+      activeAccount,
+      activeStageMode,
+      demographics,
+      pendingPostResult,
+      phase,
+      preAnswers,
+      preDurationMs,
+      preResult,
+      result,
+      selectedAvatar,
+    ]
+  );
+
+  const handlePart4DraftChange = useCallback(
+    (ratings: Record<string, LikertScore>, sectionIndex: number, draftElapsedMs: number) => {
+      part4DraftRef.current = { ratings, sectionIndex, elapsedMs: draftElapsedMs };
+      if (phase === 'part4_survey') {
+        saveRecoverySnapshot({
+          version: 1,
+          savedAtMs: Date.now(),
+          phase,
+          activeStageMode,
+          selectedAvatar,
+          demographics,
+          activeAccount,
+          preAnswers,
+          preDurationMs,
+          preResult,
+          pendingPostResult,
+          result,
+          canvasProgress: canvasProgressRef.current,
+          part4Ratings: ratings,
+          part4SectionIndex: sectionIndex,
+          part4ElapsedMs: draftElapsedMs,
+          wasOfflineDuringSession: wasOfflineDuringSessionRef.current,
+        });
+      }
+    },
+    [
+      activeAccount,
+      activeStageMode,
+      demographics,
+      pendingPostResult,
+      phase,
+      preAnswers,
+      preDurationMs,
+      preResult,
+      result,
+      selectedAvatar,
+    ]
+  );
+
+  const handleContinueRecoveredSession = useCallback(() => {
+    soundEngine.playSfx('click');
+    const prompt = recoveryPrompt;
+    setRecoveryPrompt(null);
+    if (!prompt) return;
+
+    if (prompt.mode === 'connection_interrupted') {
+      // Live in-memory session was never lost; continue seamlessly
+      return;
+    }
+
+    const snap = prompt.snapshot;
+    soundEngine.startMusic();
+    wasOfflineDuringSessionRef.current = snap.wasOfflineDuringSession;
+    setActiveStageMode(snap.activeStageMode);
+    setSelectedAvatar(snap.selectedAvatar);
+    setDemographics(snap.demographics);
+    setActiveAccount(snap.activeAccount);
+    setPreAnswers(snap.preAnswers ?? []);
+    setPreDurationMs(snap.preDurationMs ?? 0);
+    setPreResult(snap.preResult ?? null);
+    setPendingPostResult(snap.pendingPostResult ?? null);
+    setResult(snap.result ?? null);
+
+    const restoredDraft = {
+      ratings: snap.part4Ratings ?? {},
+      sectionIndex: snap.part4SectionIndex ?? 0,
+      elapsedMs: snap.part4ElapsedMs ?? 0,
+    };
+    part4DraftRef.current = restoredDraft;
+    setPart4InitialDraft(restoredDraft);
+
+    if (snap.canvasProgress && (snap.phase === 'pre_playing' || snap.phase === 'post_playing')) {
+      canvasProgressRef.current = snap.canvasProgress;
+      restoreProgressRef.current = snap.canvasProgress;
+      setElapsedMs(snap.canvasProgress.elapsedMs);
+    }
+
+    if (snap.phase === 'pre_complete' && snap.preResult) {
+      const queued = loadPendingSyncQueue().some((q) => q.id === snap.preResult?.submissionId);
+      setArchiveState(queued ? (isOnline ? 'saving' : 'offline_queued') : 'saved');
+      if (queued && isOnline) {
+        void flushPendingSyncQueue();
+      }
+    } else if (snap.phase === 'complete' && snap.result) {
+      const syncId =
+        snap.result.submissionId ??
+        snap.activeAccount?.submissionId ??
+        `post_${snap.result.participant}`;
+      const queued = loadPendingSyncQueue().some((q) => q.id === syncId);
+      setArchiveState(queued ? (isOnline ? 'saving' : 'offline_queued') : 'saved');
+      if (queued && isOnline) {
+        void flushPendingSyncQueue();
+      }
+    }
+
+    setPhase(snap.phase);
+    showToast('Resumed saved participant progress');
+  }, [flushPendingSyncQueue, isOnline, recoveryPrompt, showToast]);
+
+  const handleListAccountsSafe = useCallback(async (): Promise<ParticipantAccount[]> => {
+    const cached = loadCachedAccounts();
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return cached;
+    }
+    try {
+      const remote = await listParticipantAccounts();
+      const merged = mergeAccounts(cached, remote);
+      saveCachedAccounts(merged);
+      return merged;
+    } catch {
+      return cached;
+    }
+  }, []);
+
+  const handleLookupAccountSafe = useCallback(
+    async (name: string): Promise<ParticipantAccount | null> => {
+      const normalized = name.trim().replace(/\s+/g, ' ').toLowerCase();
+      const cached = loadCachedAccounts();
+      const cachedMatch =
+        cached.find(
+          (acc) => acc.demographics.name.trim().replace(/\s+/g, ' ').toLowerCase() === normalized
+        ) ?? null;
+
+      if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        return cachedMatch;
+      }
+
+      try {
+        const remote = await lookupParticipantAccount(name);
+        if (remote) {
+          const finalAcc =
+            cachedMatch && cachedMatch.postCompleted && !remote.postCompleted
+              ? { ...remote, postCompleted: true }
+              : remote;
+          upsertCachedAccount(finalAcc);
+          return finalAcc;
+        }
+        return cachedMatch;
+      } catch {
+        return cachedMatch;
+      }
+    },
+    []
+  );
 
   const handlePickupSfx = useCallback(() => {
     soundEngine.playSfx('pickup');
@@ -546,6 +1007,7 @@ export default function App() {
           submitAnswerRef={submitAnswerRef}
           leaveRoomRef={leaveRoomRef}
           retryModelsRef={retryModelsRef}
+          restoreProgressRef={restoreProgressRef}
           onModelsLoaded={handleModelsLoaded}
           onModelsError={handleModelsError}
           onRoomProgressChange={setRooms}
@@ -554,6 +1016,7 @@ export default function App() {
           onTimerTick={setElapsedMs}
           onToast={showToast}
           onPickupSfx={handlePickupSfx}
+          onProgressSnapshot={handleProgressSnapshot}
           onPreSimComplete={handlePreSimComplete}
           onQuestComplete={handleQuestComplete}
         />
@@ -741,8 +1204,8 @@ export default function App() {
             selectedAvatar={selectedAvatar}
             initialData={demographics}
             onAvatarChange={handleAvatarChange}
-            onListAccounts={listParticipantAccounts}
-            onLookupAccount={lookupParticipantAccount}
+            onListAccounts={handleListAccountsSafe}
+            onLookupAccount={handleLookupAccountSafe}
             onSubmitPreRegistration={handleDemographicsSubmit}
             onResumePostAccount={handleResumePostAccount}
             onRetryModels={handleRetryModels}
@@ -757,6 +1220,7 @@ export default function App() {
             preAnsweredCount={0}
             onBack={() => {
               soundEngine.playSfx('click');
+              clearRecoverySnapshot();
               setPhase('landing');
             }}
             onBegin={handleBeginPreSim}
@@ -824,6 +1288,10 @@ export default function App() {
           <Part4SurveyOverlay
             participantName={pendingPostResult.demographics.name || 'Participant'}
             participantCode={pendingPostResult.participant}
+            initialRatings={part4InitialDraft.ratings}
+            initialSectionIndex={part4InitialDraft.sectionIndex}
+            initialElapsedMs={part4InitialDraft.elapsedMs}
+            onDraftChange={handlePart4DraftChange}
             onComplete={handlePart4SurveyComplete}
           />
         )}
@@ -838,6 +1306,18 @@ export default function App() {
               if (result && activeAccount) void persistPostResult(result, activeAccount);
             }}
             onRestart={resetToLanding}
+          />
+        )}
+
+        {/* Offline Safety Net Recovery Modal (Continue or New Participant) */}
+        {recoveryPrompt && !adminOpen && (
+          <SessionRecoveryOverlay
+            mode={recoveryPrompt.mode}
+            isOnline={isOnline}
+            snapshot={recoveryPrompt.snapshot}
+            pendingSyncCount={pendingSyncCount}
+            onContinue={handleContinueRecoveredSession}
+            onStartNew={resetToLanding}
           />
         )}
 
