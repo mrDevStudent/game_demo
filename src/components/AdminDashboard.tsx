@@ -25,8 +25,10 @@ import {
 } from '../data/questionnaires';
 import {
   checkIsAdminUser,
+  setActiveSimulationStage,
   signInAdminWithGoogle,
   signOutAdmin,
+  SimulationModeMeta,
   subscribeArchiveRecords,
   subscribeToAuth,
   updateArchiveRecord,
@@ -41,6 +43,7 @@ import {
   PreSimulationAnswer,
   QuestArchiveRecord,
   QuestionnaireAnswer,
+  SimulationStage,
 } from '../types';
 import {
   buildArchiveCohortSvg,
@@ -50,6 +53,8 @@ import {
 
 interface AdminDashboardProps {
   open: boolean;
+  activeStage: SimulationStage;
+  stageModeMeta?: SimulationModeMeta;
   onClose: () => void;
 }
 
@@ -60,7 +65,12 @@ function formatDuration(ms: number): string {
   return `${mins}:${String(secs).padStart(2, '0')}`;
 }
 
-export const AdminDashboard: React.FC<AdminDashboardProps> = ({ open, onClose }) => {
+export const AdminDashboard: React.FC<AdminDashboardProps> = ({
+  open,
+  activeStage,
+  stageModeMeta,
+  onClose,
+}) => {
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [isAdmin, setIsAdmin] = useState(false);
@@ -82,6 +92,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ open, onClose })
   const [editError, setEditError] = useState<string | null>(null);
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [copiedSvg, setCopiedSvg] = useState(false);
+
+  const [switchingStage, setSwitchingStage] = useState(false);
+  const [stageError, setStageError] = useState<string | null>(null);
 
   // Editable form state
   const [draftName, setDraftName] = useState('');
@@ -238,6 +251,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ open, onClose })
       setSelectedId(null);
     } finally {
       setAuthBusy(false);
+    }
+  };
+
+  const handleStageSwitch = async (nextStage: SimulationStage) => {
+    if (!authUser?.email || nextStage === activeStage || switchingStage) return;
+    setSwitchingStage(true);
+    setStageError(null);
+    try {
+      await setActiveSimulationStage(nextStage, authUser.email);
+      setSaveFeedback(
+        nextStage === 'pre'
+          ? 'Switched landing page to Pre-Simulation mode.'
+          : 'Switched landing page to Post-Simulation mode.'
+      );
+      window.setTimeout(() => setSaveFeedback(null), 2600);
+    } catch (err) {
+      setStageError(err instanceof Error ? err.message : 'Failed to switch simulation mode.');
+    } finally {
+      setSwitchingStage(false);
     }
   };
 
@@ -488,7 +520,72 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ open, onClose })
           </div>
         ) : (
           /* Main Admin Workspace */
-          <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[320px_1fr] bg-slate-50">
+          <div className="flex-1 min-h-0 flex flex-col bg-slate-50">
+            {/* Admin-Only Simulation Stage Mode Switcher */}
+            <div className="border-b border-slate-200 bg-white px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-3 shrink-0">
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-xs font-bold text-slate-900">
+                    Active Simulation Mode
+                  </span>
+                  <span
+                    className={`rounded-md border px-2 py-0.5 text-[10.5px] font-semibold ${
+                      activeStage === 'pre'
+                        ? 'bg-blue-50 border-blue-200 text-blue-700'
+                        : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                    }`}
+                  >
+                    {activeStage === 'pre'
+                      ? 'Pre-Simulation (Part II)'
+                      : 'Post-Simulation (Part III)'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-500 mt-0.5">
+                  {activeStage === 'pre'
+                    ? 'Landing page shows Pre-Simulation registration for new participants.'
+                    : 'Landing page shows Post-Simulation registered-name sign in for returning participants.'}
+                  {stageModeMeta?.updatedBy ? ` · Last updated by ${stageModeMeta.updatedBy}` : ''}
+                </p>
+                {stageError && (
+                  <p className="text-[11px] font-medium text-rose-600 mt-1">{stageError}</p>
+                )}
+              </div>
+
+              <div className="flex items-center gap-1.5 rounded-xl bg-slate-100 border border-slate-200 p-1 shrink-0">
+                <button
+                  type="button"
+                  disabled={switchingStage}
+                  onClick={() => void handleStageSwitch('pre')}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-60 ${
+                    activeStage === 'pre'
+                      ? 'bg-blue-600 text-white shadow-sm'
+                      : 'text-slate-700 hover:bg-white/80'
+                  }`}
+                >
+                  {switchingStage && activeStage !== 'pre' && (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  )}
+                  <span>Pre-Simulation</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={switchingStage}
+                  onClick={() => void handleStageSwitch('post')}
+                  className={`flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap disabled:opacity-60 ${
+                    activeStage === 'post'
+                      ? 'bg-emerald-600 text-white shadow-sm'
+                      : 'text-slate-700 hover:bg-white/80'
+                  }`}
+                >
+                  {switchingStage && activeStage !== 'post' && (
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                  )}
+                  <span>Post-Simulation</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[320px_1fr]">
             {/* Left Sidebar: Archive Records List */}
             <aside className="border-b lg:border-b-0 lg:border-r border-slate-200 bg-white flex flex-col min-h-0 max-h-72 lg:max-h-none">
               <div className="p-3.5 border-b border-slate-200 space-y-2.5">
@@ -1015,6 +1112,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ open, onClose })
                 </div>
               )}
             </main>
+            </div>
           </div>
         )}
       </div>

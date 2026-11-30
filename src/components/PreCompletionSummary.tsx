@@ -1,6 +1,5 @@
 import React from 'react';
 import {
-  ArrowRight,
   CheckCircle2,
   CloudUpload,
   RefreshCw,
@@ -15,7 +14,6 @@ interface PreCompletionSummaryProps {
   archiveError: string | null;
   onRetryArchive: () => void;
   onDoneForLater: () => void;
-  onGoToPostSignIn: () => void;
 }
 
 function formatTime(ms: number): string {
@@ -31,7 +29,6 @@ export const PreCompletionSummary: React.FC<PreCompletionSummaryProps> = ({
   archiveError,
   onRetryArchive,
   onDoneForLater,
-  onGoToPostSignIn,
 }) => {
   return (
     <div className="fixed inset-0 z-20 flex items-center justify-center p-3 sm:p-4 pointer-events-none">
@@ -118,8 +115,8 @@ export const PreCompletionSummary: React.FC<PreCompletionSummaryProps> = ({
         </div>
 
         <div className="rounded-xl border border-amber-200 bg-amber-50 px-3.5 py-2.5 mb-4 text-xs text-amber-950 leading-relaxed">
-          <strong>For Post-Simulation next week:</strong> Return to this app, open the{' '}
-          <strong>Post-Simulation Sign In</strong> tab, and enter your registered full name (
+          <strong>For Post-Simulation next week:</strong> Once your administrator switches the simulator to{' '}
+          <strong>Post-Simulation mode</strong>, return to this app and enter your registered full name (
           <span className="font-semibold">{preResult.demographics.name}</span>).
         </div>
 
@@ -168,15 +165,6 @@ export const PreCompletionSummary: React.FC<PreCompletionSummaryProps> = ({
           >
             <RotateCcw className="w-4 h-4 shrink-0" />
             <span>Done · Return to Start</span>
-          </button>
-          <button
-            type="button"
-            disabled={archiveState === 'saving'}
-            onClick={onGoToPostSignIn}
-            className="flex items-center justify-center gap-2 rounded-xl border border-slate-300 bg-white px-4 py-2.5 text-xs sm:text-sm font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-60 transition-colors whitespace-nowrap"
-          >
-            <span>Post-Sim Sign In</span>
-            <ArrowRight className="w-4 h-4 shrink-0" />
           </button>
         </div>
       </div>

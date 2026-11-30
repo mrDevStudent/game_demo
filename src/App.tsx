@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { Camera, Maximize2, Minimize2, ShieldCheck, VideoOff, Volume2, VolumeX } from 'lucide-react';
 import { CampusCanvas, JoystickInput } from './scene/CampusCanvas';
-import { DemographicsLanding, LandingAuthMode } from './components/DemographicsLanding';
+import { DemographicsLanding } from './components/DemographicsLanding';
 import { BriefingOverlay } from './components/BriefingOverlay';
 import { PreCompletionSummary } from './components/PreCompletionSummary';
 import { GameplayHud } from './components/GameplayHud';
@@ -14,6 +14,8 @@ import {
   lookupParticipantAccount,
   savePostSimulationForAccount,
   savePreSimulationAccount,
+  SimulationModeMeta,
+  subscribeSimulationMode,
 } from './services/firebaseArchive';
 import { soundEngine } from './audio/soundEngine';
 import {
@@ -44,8 +46,10 @@ function generateParticipantCode(): string {
 
 export default function App() {
   const [phase, setPhase] = useState<SimPhase>('landing');
-  const [landingMode, setLandingMode] = useState<LandingAuthMode>('pre');
-  const [initialLookupName, setInitialLookupName] = useState('');
+  const [activeStageMode, setActiveStageMode] = useState<SimulationStage>('pre');
+  const [stageModeMeta, setStageModeMeta] = useState<SimulationModeMeta | undefined>(undefined);
+  const [stageConfigReady, setStageConfigReady] = useState(false);
+
   const [selectedAvatar, setSelectedAvatar] = useState<AvatarGender>('female');
   const [demographics, setDemographics] = useState<DemographicsData | null>(null);
   const [activeAccount, setActiveAccount] = useState<ParticipantAccount | null>(null);
@@ -160,6 +164,19 @@ export default function App() {
       showToast('Fullscreen not available here');
     }
   }, [showToast]);
+
+  useEffect(() => {
+    const unsub = subscribeSimulationMode(
+      (stage, meta) => {
+        setActiveStageMode(stage);
+        setStageModeMeta(meta);
+      },
+      () => {
+        setStageConfigReady(true);
+      }
+    );
+    return unsub;
+  }, []);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -408,7 +425,7 @@ export default function App() {
     [activeAccount, persistPostResult, preAnswers, preDurationMs]
   );
 
-  const resetToLanding = useCallback((targetMode: LandingAuthMode, lookupName = '') => {
+  const resetToLanding = useCallback(() => {
     soundEngine.playSfx('click');
     setResult(null);
     setPreResult(null);
@@ -422,8 +439,6 @@ export default function App() {
     setRoomCounter(null);
     setArchiveState('saving');
     setArchiveError(null);
-    setLandingMode(targetMode);
-    setInitialLookupName(lookupName);
     setSessionResetKey((k) => k + 1);
     setPhase('landing');
   }, []);
@@ -532,15 +547,15 @@ export default function App() {
           )}
         </div>
 
-        {/* Phase 1: Landing Page (Pre-Sim Registration or Post-Sim Registered Name Sign In) */}
+        {/* Phase 1: Landing Page (Stage Controlled Exclusively via Admin Panel) */}
         {phase === 'landing' && (
           <DemographicsLanding
+            activeStage={activeStageMode}
+            stageConfigReady={stageConfigReady}
             modelsLoaded={modelsLoaded}
             modelsError={modelsError}
             selectedAvatar={selectedAvatar}
             initialData={demographics}
-            initialMode={landingMode}
-            initialLookupName={initialLookupName}
             onAvatarChange={handleAvatarChange}
             onLookupAccount={lookupParticipantAccount}
             onSubmitPreRegistration={handleDemographicsSubmit}
@@ -572,8 +587,7 @@ export default function App() {
             onRetryArchive={() => {
               if (preResult) void persistPreSimulation(preResult);
             }}
-            onDoneForLater={() => resetToLanding('pre', '')}
-            onGoToPostSignIn={() => resetToLanding('post', preResult.demographics.name)}
+            onDoneForLater={resetToLanding}
           />
         )}
 
@@ -629,12 +643,17 @@ export default function App() {
             onRetryArchive={() => {
               if (result && activeAccount) void persistPostResult(result, activeAccount);
             }}
-            onRestart={() => resetToLanding('pre', '')}
+            onRestart={resetToLanding}
           />
         )}
 
-        {/* Admin Dashboard Overlay (Archive, Edit, SVG Download & Copy — No Delete) */}
-        <AdminDashboard open={adminOpen} onClose={() => setAdminOpen(false)} />
+        {/* Admin Dashboard Overlay (Active Stage Switch, Archive, Edit, SVG Download & Copy — No Delete) */}
+        <AdminDashboard
+          open={adminOpen}
+          activeStage={activeStageMode}
+          stageModeMeta={stageModeMeta}
+          onClose={() => setAdminOpen(false)}
+        />
       </div>
     </ErrorBoundary>
   );

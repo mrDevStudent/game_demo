@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useState } from 'react';
 import {
   ArrowRight,
   Check,
@@ -16,17 +16,16 @@ import {
   formatGenderDisplay,
   GenderOption,
   ParticipantAccount,
+  SimulationStage,
 } from '../types';
 
-export type LandingAuthMode = 'pre' | 'post';
-
 interface DemographicsLandingProps {
+  activeStage: SimulationStage;
+  stageConfigReady: boolean;
   modelsLoaded: boolean;
   modelsError: string | null;
   selectedAvatar: AvatarGender;
   initialData: DemographicsData | null;
-  initialMode?: LandingAuthMode;
-  initialLookupName?: string;
   onAvatarChange: (avatar: AvatarGender) => void;
   onLookupAccount: (name: string) => Promise<ParticipantAccount | null>;
   onSubmitPreRegistration: (data: DemographicsData) => void;
@@ -35,20 +34,18 @@ interface DemographicsLandingProps {
 }
 
 export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
+  activeStage,
+  stageConfigReady,
   modelsLoaded,
   modelsError,
   selectedAvatar,
   initialData,
-  initialMode = 'pre',
-  initialLookupName = '',
   onAvatarChange,
   onLookupAccount,
   onSubmitPreRegistration,
   onResumePostAccount,
   onRetryModels,
 }) => {
-  const [mode, setMode] = useState<LandingAuthMode>(initialMode);
-
   // Pre-Simulation registration state
   const [name, setName] = useState(initialData?.name ?? '');
   const [age, setAge] = useState(initialData?.age ? String(initialData.age) : '');
@@ -61,20 +58,10 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   // Post-Simulation returning sign-in state
-  const [loginName, setLoginName] = useState(initialLookupName);
+  const [loginName, setLoginName] = useState('');
   const [lookingUp, setLookingUp] = useState(false);
   const [foundAccount, setFoundAccount] = useState<ParticipantAccount | null>(null);
   const [loginError, setLoginError] = useState<string | null>(null);
-
-  useEffect(() => {
-    setMode(initialMode);
-  }, [initialMode]);
-
-  useEffect(() => {
-    if (initialLookupName) {
-      setLoginName(initialLookupName);
-    }
-  }, [initialLookupName]);
 
   const handleSelectGender = (option: GenderOption) => {
     setGender(option);
@@ -122,7 +109,7 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
           );
         } else {
           setErrorMsg(
-            `"${existing.demographics.name}" is already registered for Post-Simulation.`
+            `"${existing.demographics.name}" is already registered for Pre-Simulation. Wait for your administrator to enable Post-Simulation mode.`
           );
         }
         return;
@@ -177,59 +164,55 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
     <div className="fixed inset-0 z-20 flex items-center justify-start p-3 sm:p-4 lg:p-10 pointer-events-none">
       <div className="pointer-events-auto w-full max-w-[520px] landscape:max-w-[46vw] lg:landscape:max-w-[520px] max-h-[calc(100dvh-1.5rem)] sm:max-h-[calc(100dvh-2rem)] lg:max-h-[calc(100vh-3rem)] overflow-y-auto rounded-2xl bg-white shadow-xl border border-slate-200/90 p-4 sm:p-5 lg:p-8 text-slate-900">
         <div className="space-y-1 lg:space-y-2 mb-3.5 lg:mb-4">
-          <p className="text-[11px] lg:text-xs font-medium text-slate-500">
-            Campus Quest · Two-Stage Assessment (Pre-Test &amp; Post-Test)
-          </p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <p className="text-[11px] lg:text-xs font-medium text-slate-500">
+              Campus Quest · Two-Stage Assessment
+            </p>
+            {stageConfigReady && (
+              <span
+                className={`inline-flex items-center gap-1 rounded-md border px-2 py-0.5 text-[11px] font-semibold ${
+                  activeStage === 'pre'
+                    ? 'bg-blue-50 border-blue-200 text-blue-700'
+                    : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                }`}
+              >
+                {activeStage === 'pre' ? (
+                  <UserPlus className="w-3 h-3 shrink-0" />
+                ) : (
+                  <LogIn className="w-3 h-3 shrink-0" />
+                )}
+                <span>
+                  {activeStage === 'pre' ? 'Pre-Simulation Mode' : 'Post-Simulation Mode'}
+                </span>
+              </span>
+            )}
+          </div>
+
           <h1 className="font-display text-lg sm:text-xl lg:text-3xl font-bold tracking-tight text-slate-900">
             Campus Quest Simulator
           </h1>
           <p className="text-xs lg:text-sm text-slate-600 leading-relaxed">
-            {mode === 'pre'
+            {!stageConfigReady
+              ? 'Loading active simulation session…'
+              : activeStage === 'pre'
               ? 'Register your demographic profile below to take the 20-item Pre-Simulation. Your name becomes your account for Post-Simulation next week.'
-              : 'Returning after Pre-Simulation? Sign in with your registered full name to resume your account for the 20-item Post-Simulation.'}
+              : 'Post-Simulation is active. Sign in with your registered full name from Pre-Simulation to begin the 20-item Post-Simulation.'}
           </p>
         </div>
 
-        {/* Stage Mode Switcher */}
-        <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 border border-slate-200 mb-4">
-          <button
-            type="button"
-            onClick={() => {
-              setMode('pre');
-              setLoginError(null);
-            }}
-            className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-              mode === 'pre'
-                ? 'bg-white text-blue-700 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <UserPlus className="w-3.5 h-3.5 shrink-0" />
-            <span>Pre-Sim · Register</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => {
-              setMode('post');
-              setErrorMsg(null);
-              setDuplicateAccount(null);
-            }}
-            className={`flex items-center justify-center gap-1.5 rounded-lg px-2.5 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
-              mode === 'post'
-                ? 'bg-white text-emerald-700 shadow-sm'
-                : 'text-slate-600 hover:text-slate-900'
-            }`}
-          >
-            <LogIn className="w-3.5 h-3.5 shrink-0" />
-            <span>Post-Sim · Sign In</span>
-          </button>
-        </div>
-
-        {mode === 'pre' ? (
+        {!stageConfigReady ? (
+          <div className="flex items-center justify-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-4 py-8 text-xs font-medium text-slate-600">
+            <Loader2 className="w-4 h-4 animate-spin text-blue-600 shrink-0" />
+            <span>Loading simulation mode…</span>
+          </div>
+        ) : activeStage === 'pre' ? (
           <form onSubmit={handlePreSubmit} className="space-y-3 lg:space-y-4" noValidate>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 lg:gap-4">
               <div className="sm:col-span-2">
-                <label htmlFor="demo-name" className="block text-xs font-semibold text-slate-700 mb-1 lg:mb-1.5">
+                <label
+                  htmlFor="demo-name"
+                  className="block text-xs font-semibold text-slate-700 mb-1 lg:mb-1.5"
+                >
                   Full Name (Account ID) <span className="text-rose-600">*</span>
                 </label>
                 <input
@@ -249,7 +232,10 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
               </div>
 
               <div>
-                <label htmlFor="demo-age" className="block text-xs font-semibold text-slate-700 mb-1 lg:mb-1.5">
+                <label
+                  htmlFor="demo-age"
+                  className="block text-xs font-semibold text-slate-700 mb-1 lg:mb-1.5"
+                >
                   Age <span className="text-rose-600">*</span>
                 </label>
                 <input
@@ -269,7 +255,10 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
               </div>
 
               <div>
-                <label htmlFor="demo-section" className="block text-xs font-semibold text-slate-700 mb-1 lg:mb-1.5">
+                <label
+                  htmlFor="demo-section"
+                  className="block text-xs font-semibold text-slate-700 mb-1 lg:mb-1.5"
+                >
                   Course &amp; Section <span className="text-rose-600">*</span>
                 </label>
                 <select
@@ -325,7 +314,10 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
               {gender === 'other' && (
                 <div className="space-y-2 pt-1">
                   <div>
-                    <label htmlFor="demo-gender-other" className="block text-[11px] font-semibold text-slate-600 mb-1">
+                    <label
+                      htmlFor="demo-gender-other"
+                      className="block text-[11px] font-semibold text-slate-600 mb-1"
+                    >
                       Other (Please specify) <span className="text-rose-600">*</span>
                     </label>
                     <input
@@ -418,22 +410,6 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                 className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs font-medium text-rose-700"
               >
                 <span className="break-words">{modelsError ?? errorMsg}</span>
-                {duplicateAccount && !duplicateAccount.postCompleted && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode('post');
-                      setLoginName(duplicateAccount.demographics.name);
-                      setFoundAccount(duplicateAccount);
-                      onAvatarChange(duplicateAccount.character);
-                      setErrorMsg(null);
-                      setDuplicateAccount(null);
-                    }}
-                    className="shrink-0 rounded-md border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-semibold text-emerald-700 hover:bg-emerald-50 transition-colors"
-                  >
-                    Switch to Post-Sim Sign In
-                  </button>
-                )}
                 {modelsError && onRetryModels && (
                   <button
                     type="button"
@@ -473,7 +449,10 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
           <div className="space-y-4">
             <form onSubmit={handlePostLookup} className="space-y-3" noValidate>
               <div>
-                <label htmlFor="post-login-name" className="block text-xs font-semibold text-slate-700 mb-1.5">
+                <label
+                  htmlFor="post-login-name"
+                  className="block text-xs font-semibold text-slate-700 mb-1.5"
+                >
                   Registered Full Name <span className="text-rose-600">*</span>
                 </label>
                 <div className="flex gap-2">

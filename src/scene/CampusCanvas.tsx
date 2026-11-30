@@ -909,7 +909,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
         world.roomGroup.visible = true;
         world.roomInterior.guideArrow.visible = true;
         const stageTag = stage === 'pre' ? 'Pre-Sim' : 'Post-Sim';
-        world.roomInterior.setRoomSign(`${stageTag} · ${room.name} · ${room.subtitle}`, room.wallColor);
+        world.roomInterior.setRoomSign(`${stageTag} · ${room.name} · ${room.subtitle}`, room.wallColor, room.id);
 
         scene.background = indoorBg.clone();
         scene.fog = new THREE.Fog(0xe6ecf2, 24, 65);

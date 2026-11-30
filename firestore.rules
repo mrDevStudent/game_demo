@@ -43,6 +43,14 @@ service cloud.firestore {
           && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
     }
 
+    function isValidAppConfig(data) {
+      return data.keys().hasAll(['activeStage', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['activeStage', 'updatedBy', 'updatedAt'])
+        && (data.activeStage == 'pre' || data.activeStage == 'post')
+        && data.updatedBy is string && data.updatedBy.size() >= 3 && data.updatedBy.size() <= 160
+        && data.updatedAt is timestamp;
+    }
+
     function isValidDemographics(d) {
       return d is map
         && d.keys().hasAll(['name', 'age', 'gender', 'section', 'consented', 'consentTimestamp'])
@@ -176,7 +184,20 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
-    // 4. Participant Accounts (name-hash lookup for Post-Simulation sign-in; no listing; atomic paired writes)
+    // 4. App Config (simulationMode readable by participants; writable only by verified Admin)
+    match /appConfig/{configId} {
+      allow get: if isValidId(configId) && configId == 'simulationMode';
+      allow list: if false;
+      allow create, update: if isValidId(configId)
+        && configId == 'simulationMode'
+        && isAdmin()
+        && isValidAppConfig(incoming())
+        && incoming().updatedBy == request.auth.token.email
+        && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // 5. Participant Accounts (direct SHA-256 key lookup + atomic Pre/Post lifecycle; Admin list & edit; NO delete)
     match /participantAccounts/{accountKey} {
       allow get: if isValidId(accountKey) && isValidAccountKey(accountKey);
       allow list: if isVerifiedAdminEmail();
@@ -204,6 +225,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
+          // Stage 2: Atomic Post-Simulation completion update
           (
             existing().postCompleted == false
             && incoming().diff(existing()).affectedKeys().hasOnly(['postCompleted', 'character', 'updatedAt'])
@@ -212,6 +234,7 @@ service cloud.firestore {
             && getAfter(/databases/$(database)/documents/questSubmissions/$(existing().submissionId)).data.stageStatus == 'completed'
           )
           ||
+          // Admin edit from Dashboard
           (
             isAdmin()
             && incoming().diff(existing()).affectedKeys().hasOnly(['demographics', 'character', 'updatedAt'])
@@ -222,7 +245,7 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 5. Quest Submissions Archive (atomic two-stage create & post-test completion; admin read/edit/archive; NO delete)
+    // 6. Quest Submissions Archive (atomic Stage 1 create & Stage 2 update; Admin-only reads & archive edits; NO delete)
     match /questSubmissions/{submissionId} {
       allow get: if isValidId(submissionId) && isAdmin();
       allow list: if isVerifiedAdminEmail();
@@ -257,6 +280,7 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
+          // Stage 2: Atomic Post-Simulation completion update
           (
             ('stageStatus' in existing())
             && existing().stageStatus == 'pre_completed'
@@ -288,6 +312,7 @@ service cloud.firestore {
             && getAfter(/databases/$(database)/documents/participantAccounts/$(existing().accountKey)).data.postCompleted == true
           )
           ||
+          // Admin-only archive & correction update
           (
             isAdmin()
             && incoming().diff(existing()).affectedKeys().hasOnly([

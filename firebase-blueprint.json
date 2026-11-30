@@ -19,9 +19,33 @@
       },
       "required": ["email", "role"]
     },
+    "AppConfig": {
+      "title": "AppConfig",
+      "description": "Admin-controlled active simulation stage configuration (Pre-Simulation vs Post-Simulation).",
+      "type": "object",
+      "properties": {
+        "activeStage": {
+          "type": "string",
+          "enum": ["pre", "post"],
+          "description": "Currently active stage displayed on the participant landing page."
+        },
+        "updatedBy": {
+          "type": "string",
+          "format": "email",
+          "maxLength": 160,
+          "description": "Email of the admin who last changed the active simulation stage."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": ["activeStage", "updatedBy", "updatedAt"]
+    },
     "ParticipantAccount": {
       "title": "ParticipantAccount",
-      "description": "Registered participant account keyed by deterministic SHA-256 hash of normalized full name, enabling returning students to sign in for Post-Simulation a week after completing Pre-Simulation.",
+      "description": "Registered participant account keyed by deterministic SHA-256 hash of normalized full name, enabling returning students to sign in for Post-Simulation once the Admin switches the active mode to Post-Simulation.",
       "type": "object",
       "properties": {
         "accountKey": {
@@ -213,6 +237,10 @@
     "/admins/{uid}": {
       "schema": { "$ref": "#/entities/AdminUser" },
       "description": "Administrator allowlist documents keyed by Firebase Auth UID."
+    },
+    "/appConfig/{configId}": {
+      "schema": { "$ref": "#/entities/AppConfig" },
+      "description": "Admin-controlled simulation mode configuration (`simulationMode`: pre vs post)."
     },
     "/participantAccounts/{accountKey}": {
       "schema": { "$ref": "#/entities/ParticipantAccount" },

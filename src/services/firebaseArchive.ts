@@ -17,6 +17,7 @@ import {
   orderBy,
   query,
   serverTimestamp,
+  setDoc,
   Timestamp,
   writeBatch,
 } from 'firebase/firestore';
@@ -32,6 +33,7 @@ import {
   QuestionnaireAnswer,
   QuestResult,
   RoomId,
+  SimulationStage,
   SpatialSample,
   SubmissionStageStatus,
   TelemetryEvent,
@@ -47,6 +49,13 @@ export const ADMIN_EMAILS: readonly string[] = [
 ];
 const COLLECTION_NAME = 'questSubmissions';
 const ACCOUNTS_COLLECTION = 'participantAccounts';
+const APP_CONFIG_COLLECTION = 'appConfig';
+const SIMULATION_MODE_DOC_ID = 'simulationMode';
+
+export interface SimulationModeMeta {
+  updatedBy?: string;
+  updatedAtMs?: number;
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -135,6 +144,51 @@ export async function checkIsAdminUser(user: User | null): Promise<boolean> {
     return snap.exists();
   } catch {
     return false;
+  }
+}
+
+export function subscribeSimulationMode(
+  onUpdate: (stage: SimulationStage, meta?: SimulationModeMeta) => void,
+  onReady?: () => void
+): () => void {
+  const ref = doc(db, APP_CONFIG_COLLECTION, SIMULATION_MODE_DOC_ID);
+  return onSnapshot(
+    ref,
+    (snap) => {
+      if (!snap.exists()) {
+        onUpdate('pre');
+      } else {
+        const data = snap.data();
+        const stage: SimulationStage = data.activeStage === 'post' ? 'post' : 'pre';
+        onUpdate(stage, {
+          updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : undefined,
+          updatedAtMs: data.updatedAt ? toMillis(data.updatedAt) : undefined,
+        });
+      }
+      onReady?.();
+    },
+    () => {
+      onUpdate('pre');
+      onReady?.();
+    }
+  );
+}
+
+export async function setActiveSimulationStage(
+  stage: SimulationStage,
+  adminEmail: string
+): Promise<void> {
+  const cleanStage: SimulationStage = stage === 'post' ? 'post' : 'pre';
+  const cleanEmail = adminEmail.trim().slice(0, 160);
+  const path = `${APP_CONFIG_COLLECTION}/${SIMULATION_MODE_DOC_ID}`;
+  try {
+    await setDoc(doc(db, APP_CONFIG_COLLECTION, SIMULATION_MODE_DOC_ID), {
+      activeStage: cleanStage,
+      updatedBy: cleanEmail,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 

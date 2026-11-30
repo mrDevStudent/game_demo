@@ -11,6 +11,7 @@ import {
   buildPlanterHedge,
   createCampusDetailTextures,
 } from './campusDetails';
+import { buildRoomInteriorGroup } from './roomInteriorBuilder';
 
 export interface BoxCollider {
   x: number;
@@ -55,7 +56,7 @@ export interface RoomInterior {
   roomColliders: BoxCollider[];
   roomCameraBounds: CameraBox;
   roomHeaderSprite: THREE.Sprite;
-  setRoomSign: (title: string, accentHex: number) => void;
+  setRoomSign: (title: string, accentHex: number, roomId?: RoomId) => void;
 }
 
 export interface CampusWorld {
@@ -177,40 +178,6 @@ function createMeadowTexture(maxAnisotropy: number): THREE.CanvasTexture {
   return tex;
 }
 
-function createRoomFloorTexture(maxAnisotropy: number): THREE.CanvasTexture {
-  const canvas = document.createElement('canvas');
-  canvas.width = 256;
-  canvas.height = 256;
-  const ctx = canvas.getContext('2d')!;
-
-  ctx.fillStyle = '#e7dfd3';
-  ctx.fillRect(0, 0, 256, 256);
-
-  ctx.strokeStyle = 'rgba(148, 134, 114, 0.28)';
-  ctx.lineWidth = 2;
-  for (let y = 0; y < 256; y += 32) {
-    ctx.beginPath();
-    ctx.moveTo(0, y);
-    ctx.lineTo(256, y);
-    ctx.stroke();
-    const shift = (y / 32) % 2 === 0 ? 0 : 64;
-    for (let x = shift; x < 256; x += 128) {
-      ctx.beginPath();
-      ctx.moveTo(x, y);
-      ctx.lineTo(x, y + 32);
-      ctx.stroke();
-    }
-  }
-
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.wrapS = THREE.RepeatWrapping;
-  tex.wrapT = THREE.RepeatWrapping;
-  tex.repeat.set(5, 4);
-  tex.anisotropy = maxAnisotropy;
-  return tex;
-}
-
 function buildCompositeTree(x: number, z: number, scale: number, tintVariant: number): THREE.Group {
   const tree = new THREE.Group();
   tree.position.set(x, 0, z);
@@ -249,304 +216,6 @@ function buildCompositeTree(x: number, z: number, scale: number, tintVariant: nu
 
   tree.add(tier1, tier2, tier3);
   return tree;
-}
-
-function buildPottedPlant(x: number, z: number): THREE.Group {
-  const plant = new THREE.Group();
-  plant.position.set(x, 0, z);
-  const potMat = new THREE.MeshStandardMaterial({ color: 0x9a6b4c, roughness: 0.78, metalness: 0.05 });
-  const pot = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.24, 0.55, 12), potMat);
-  pot.position.y = 0.275;
-  pot.castShadow = true;
-
-  const soil = new THREE.Mesh(
-    new THREE.CylinderGeometry(0.29, 0.29, 0.05, 12),
-    new THREE.MeshStandardMaterial({ color: 0x3f2e21, roughness: 0.95 })
-  );
-  soil.position.y = 0.54;
-
-  const leafMat = new THREE.MeshStandardMaterial({ color: 0x2f855a, roughness: 0.72, metalness: 0.04 });
-  const crown1 = new THREE.Mesh(new THREE.DodecahedronGeometry(0.36, 0), leafMat);
-  crown1.position.set(0, 0.85, 0);
-  crown1.castShadow = true;
-  const crown2 = new THREE.Mesh(new THREE.DodecahedronGeometry(0.25, 0), leafMat);
-  crown2.position.set(0.16, 1.05, 0.1);
-  crown2.castShadow = true;
-
-  plant.add(pot, soil, crown1, crown2);
-  return plant;
-}
-
-function buildBookshelf(x: number, z: number, rotY: number): THREE.Group {
-  const shelf = new THREE.Group();
-  shelf.position.set(x, 0, z);
-  shelf.rotation.y = rotY;
-
-  const woodMat = new THREE.MeshStandardMaterial({ color: 0x7c583a, roughness: 0.72, metalness: 0.06 });
-  const back = new THREE.Mesh(new THREE.BoxGeometry(2.2, 2.5, 0.12), woodMat);
-  back.position.set(0, 1.25, -0.2);
-  back.castShadow = true;
-
-  const left = new THREE.Mesh(new THREE.BoxGeometry(0.12, 2.5, 0.45), woodMat);
-  left.position.set(-1.04, 1.25, 0);
-  const right = new THREE.Mesh(new THREE.BoxGeometry(0.12, 2.5, 0.45), woodMat);
-  right.position.set(1.04, 1.25, 0);
-  shelf.add(back, left, right);
-
-  [0.2, 0.85, 1.5, 2.15, 2.46].forEach((sy) => {
-    const plank = new THREE.Mesh(new THREE.BoxGeometry(2.16, 0.08, 0.44), woodMat);
-    plank.position.set(0, sy, 0);
-    plank.castShadow = true;
-    shelf.add(plank);
-  });
-
-  const bookColors = [0x2563eb, 0xd97706, 0x059669, 0xe11d48, 0x475569];
-  [0.24, 0.89, 1.54].forEach((by, rowIdx) => {
-    for (let b = 0; b < 5; b += 1) {
-      const book = new THREE.Mesh(
-        new THREE.BoxGeometry(0.24, 0.44, 0.28),
-        new THREE.MeshStandardMaterial({ color: bookColors[(b + rowIdx) % bookColors.length], roughness: 0.65 })
-      );
-      book.position.set(-0.72 + b * 0.34, by + 0.22, 0.02);
-      shelf.add(book);
-    }
-  });
-
-  return shelf;
-}
-
-function buildRoomInteriorGroup(maxAnisotropy: number): RoomInterior {
-  const group = new THREE.Group();
-  const floorTex = createRoomFloorTexture(maxAnisotropy);
-
-  // Room dimensions: 18m wide (-9..9), 14m deep (-6.5..7.5), 4.6m high
-  const floor = new THREE.Mesh(
-    new THREE.PlaneGeometry(18, 14),
-    new THREE.MeshStandardMaterial({ map: floorTex, roughness: 0.72, metalness: 0.05 })
-  );
-  floor.rotation.x = -Math.PI / 2;
-  floor.receiveShadow = true;
-  group.add(floor);
-
-  const wallMat = new THREE.MeshStandardMaterial({ color: 0xf4f1ea, roughness: 0.86, metalness: 0.02 });
-  const wainscotMat = new THREE.MeshStandardMaterial({ color: 0xd8d0c3, roughness: 0.76, metalness: 0.04 });
-  const trimMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.5, metalness: 0.2 });
-
-  // Back wall (-Z behind consultation desk)
-  const backWall = new THREE.Mesh(new THREE.BoxGeometry(18, 4.6, 0.3), wallMat);
-  backWall.position.set(0, 2.3, -6.5);
-  backWall.receiveShadow = true;
-  const backWainscot = new THREE.Mesh(new THREE.BoxGeometry(17.8, 1.15, 0.34), wainscotMat);
-  backWainscot.position.set(0, 0.575, -6.48);
-  group.add(backWall, backWainscot);
-
-  // Left & right walls
-  [-9, 9].forEach((wx) => {
-    const sideWall = new THREE.Mesh(new THREE.BoxGeometry(0.3, 4.6, 14), wallMat);
-    sideWall.position.set(wx, 2.3, 0.5);
-    sideWall.receiveShadow = true;
-    const sideWainscot = new THREE.Mesh(new THREE.BoxGeometry(0.34, 1.15, 13.8), wainscotMat);
-    sideWainscot.position.set(wx, 0.575, 0.5);
-    group.add(sideWall, sideWainscot);
-
-    // Bright daylight window panels
-    const winFrame = new THREE.Mesh(new THREE.BoxGeometry(0.38, 1.9, 4.6), trimMat);
-    winFrame.position.set(wx, 2.6, 0.2);
-    const winGlass = new THREE.Mesh(
-      new THREE.BoxGeometry(0.42, 1.65, 4.3),
-      new THREE.MeshStandardMaterial({ color: 0xdbeafe, emissive: 0xbfdbfe, emissiveIntensity: 0.35, roughness: 0.2 })
-    );
-    winGlass.position.set(wx, 2.6, 0.2);
-    group.add(winFrame, winGlass);
-  });
-
-  // Front entrance wall (+Z) with framed exit doorway
-  [-5.25, 5.25].forEach((fx) => {
-    const seg = new THREE.Mesh(new THREE.BoxGeometry(7.5, 4.6, 0.3), wallMat);
-    seg.position.set(fx, 2.3, 7.5);
-    group.add(seg);
-  });
-  const headerWall = new THREE.Mesh(new THREE.BoxGeometry(3.2, 1.4, 0.3), wallMat);
-  headerWall.position.set(0, 3.9, 7.5);
-  const doorArch = new THREE.Mesh(new THREE.BoxGeometry(3.1, 3.25, 0.36), trimMat);
-  doorArch.position.set(0, 1.62, 7.5);
-  const doorRecess = new THREE.Mesh(
-    new THREE.BoxGeometry(2.7, 3.05, 0.38),
-    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.5 })
-  );
-  doorRecess.position.set(0, 1.52, 7.52);
-  group.add(headerWall, doorArch, doorRecess);
-
-  // Subtle ceiling beams (open above camera overhead so top-down angles never clip)
-  [-3.2, 0.8, 4.8].forEach((bz) => {
-    const beam = new THREE.Mesh(new THREE.BoxGeometry(17.8, 0.22, 0.28), trimMat);
-    beam.position.set(0, 4.48, bz);
-    group.add(beam);
-  });
-
-  // Consultation Desk (at z = -2.4)
-  const deskGroup = new THREE.Group();
-  deskGroup.position.set(0, 0, -2.4);
-  const deskTopMat = new THREE.MeshStandardMaterial({ color: 0x8b5e3c, roughness: 0.48, metalness: 0.08 });
-  const deskMetalMat = new THREE.MeshStandardMaterial({ color: 0x334155, roughness: 0.38, metalness: 0.55 });
-
-  const deskTop = new THREE.Mesh(new THREE.BoxGeometry(2.7, 0.1, 1.1), deskTopMat);
-  deskTop.position.y = 0.78;
-  deskTop.castShadow = true;
-  deskTop.receiveShadow = true;
-
-  const modestyPanel = new THREE.Mesh(new THREE.BoxGeometry(2.45, 0.65, 0.08), wainscotMat);
-  modestyPanel.position.set(0, 0.42, 0.42);
-  modestyPanel.castShadow = true;
-
-  [
-    [-1.22, -0.45],
-    [1.22, -0.45],
-    [-1.22, 0.45],
-    [1.22, 0.45],
-  ].forEach(([lx, lz]) => {
-    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.74, 0.08), deskMetalMat);
-    leg.position.set(lx, 0.37, lz);
-    leg.castShadow = true;
-    deskGroup.add(leg);
-  });
-
-  // Desk props (visible in 1st-person seated view)
-  const clipboard = new THREE.Mesh(
-    new THREE.BoxGeometry(0.34, 0.025, 0.44),
-    new THREE.MeshStandardMaterial({ color: 0xf8fafc, roughness: 0.8 })
-  );
-  clipboard.position.set(-0.55, 0.845, -0.15);
-  clipboard.rotation.y = 0.15;
-
-  const lampBase = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.13, 0.04, 14), deskMetalMat);
-  lampBase.position.set(0.95, 0.85, -0.15);
-  const lampStem = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.38, 10), deskMetalMat);
-  lampStem.position.set(0.95, 1.04, -0.15);
-  const lampShade = new THREE.Mesh(
-    new THREE.ConeGeometry(0.14, 0.16, 14),
-    new THREE.MeshStandardMaterial({ color: 0x1e40af, roughness: 0.45 })
-  );
-  lampShade.position.set(0.9, 1.24, -0.12);
-  lampShade.rotation.z = 0.25;
-
-  const nameplate = new THREE.Mesh(
-    new THREE.BoxGeometry(0.46, 0.11, 0.08),
-    new THREE.MeshStandardMaterial({ color: 0x1e293b, roughness: 0.35, metalness: 0.4 })
-  );
-  nameplate.position.set(0.45, 0.885, 0.34);
-
-  deskGroup.add(deskTop, modestyPanel, clipboard, lampBase, lampStem, lampShade, nameplate);
-  group.add(deskGroup);
-
-  // Desk Chair (at z = -3.65, facing +Z toward the patient with clean legroom)
-  const chairGroup = new THREE.Group();
-  chairGroup.position.set(0, 0, -3.65);
-  const cushionMat = new THREE.MeshStandardMaterial({ color: 0x1d4ed8, roughness: 0.68, metalness: 0.05 });
-
-  const basePole = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.055, 0.42, 10), deskMetalMat);
-  basePole.position.y = 0.24;
-  const baseHub = new THREE.Mesh(new THREE.CylinderGeometry(0.32, 0.34, 0.06, 10), deskMetalMat);
-  baseHub.position.y = 0.04;
-  const seat = new THREE.Mesh(new THREE.BoxGeometry(0.62, 0.1, 0.58), cushionMat);
-  seat.position.y = 0.48;
-  seat.castShadow = true;
-  const backrest = new THREE.Mesh(new THREE.BoxGeometry(0.58, 0.62, 0.09), cushionMat);
-  backrest.position.set(0, 0.84, -0.25);
-  backrest.castShadow = true;
-  chairGroup.add(basePole, baseHub, seat, backrest);
-  group.add(chairGroup);
-
-  // Room Props: Bookshelves, Plants & Waiting Queue Floor Runner
-  group.add(buildBookshelf(-6.5, -5.8, 0));
-  group.add(buildBookshelf(6.5, -5.8, 0));
-  group.add(buildPottedPlant(-7.8, -5.4));
-  group.add(buildPottedPlant(7.8, -5.4));
-  group.add(buildPottedPlant(-7.6, 5.6));
-  group.add(buildPottedPlant(7.6, 5.6));
-
-  const runnerMat = new THREE.MeshStandardMaterial({ color: 0xcbd5e1, roughness: 0.88 });
-  const queueRunner = new THREE.Mesh(new THREE.PlaneGeometry(1.7, 7.6), runnerMat);
-  queueRunner.rotation.x = -Math.PI / 2;
-  queueRunner.position.set(0, 0.02, 2.2);
-  queueRunner.receiveShadow = true;
-  group.add(queueRunner);
-
-  // Room Header Sign on Back Wall
-  const roomHeaderSprite = createLabelSprite('Consultation Room', 0, 3.25, -6.1, 0.9, 'rgba(15, 23, 42, 0.86)', '#3b82f6');
-  group.add(roomHeaderSprite);
-
-  // Animated Floating 3D Arrow above Chair
-  const guideArrow = new THREE.Group();
-  guideArrow.position.set(0, 2.25, -3.65);
-  const arrowMat = new THREE.MeshStandardMaterial({
-    color: 0x2563eb,
-    emissive: 0x1d4ed8,
-    emissiveIntensity: 0.55,
-    roughness: 0.28,
-    metalness: 0.15,
-  });
-  const arrowTip = new THREE.Mesh(new THREE.ConeGeometry(0.32, 0.52, 16), arrowMat);
-  arrowTip.rotation.x = Math.PI;
-  arrowTip.position.y = -0.18;
-  const arrowShaft = new THREE.Mesh(new THREE.CylinderGeometry(0.11, 0.11, 0.52, 14), arrowMat);
-  arrowShaft.position.y = 0.28;
-  guideArrow.add(arrowTip, arrowShaft);
-  group.add(guideArrow);
-
-  const setRoomSign = (title: string, accentHex: number) => {
-    const mat = roomHeaderSprite.material as THREE.SpriteMaterial;
-    if (mat.map) mat.map.dispose();
-    const borderHex = `#${accentHex.toString(16).padStart(6, '0')}`;
-    mat.map = createSignTexture(title, 'rgba(15, 23, 42, 0.88)', borderHex);
-    mat.needsUpdate = true;
-  };
-
-  const deskCollider: BoxCollider = { x: 0, z: -2.4, hw: 1.42, hd: 0.58 };
-  const roomColliders: BoxCollider[] = [
-    deskCollider,
-    // Bookshelves
-    { x: -6.5, z: -5.8, hw: 1.15, hd: 0.3 },
-    { x: 6.5, z: -5.8, hw: 1.15, hd: 0.3 },
-    // Potted plants
-    { x: -7.8, z: -5.4, hw: 0.42, hd: 0.42 },
-    { x: 7.8, z: -5.4, hw: 0.42, hd: 0.42 },
-    { x: -7.6, z: 5.6, hw: 0.42, hd: 0.42 },
-    { x: 7.6, z: 5.6, hw: 0.42, hd: 0.42 },
-  ];
-
-  // Camera stays strictly inside room walls (x=±8.85, z=-6.35..7.35) and under beams (y=4.37)
-  const roomCameraBounds: CameraBox = {
-    minX: -8.35,
-    maxX: 8.35,
-    minY: 0.42,
-    maxY: 3.95,
-    minZ: -5.85,
-    maxZ: 6.85,
-  };
-
-  return {
-    group,
-    chairPos: new THREE.Vector3(0, 0, -3.65),
-    deskPos: new THREE.Vector3(0, 0, -2.4),
-    eyePos: new THREE.Vector3(0, 1.48, -3.45),
-    lookAtTarget: new THREE.Vector3(0, 1.36, -0.95),
-    patientSpot: new THREE.Vector3(0, 0, -0.95),
-    patientExitSpot: new THREE.Vector3(6.2, 0, 3.8),
-    queueSpots: [
-      new THREE.Vector3(-1.35, 0, 1.25),
-      new THREE.Vector3(-1.35, 0, 2.35),
-      new THREE.Vector3(-1.35, 0, 3.45),
-      new THREE.Vector3(-1.35, 0, 4.55),
-      new THREE.Vector3(-1.35, 0, 5.65),
-    ],
-    guideArrow,
-    deskCollider,
-    roomColliders,
-    roomCameraBounds,
-    roomHeaderSprite,
-    setRoomSign,
-  };
 }
 
 export function buildCampusWorld(scene: THREE.Scene, maxAnisotropy: number): CampusWorld {
@@ -887,6 +556,7 @@ export function buildCampusWorld(scene: THREE.Scene, maxAnisotropy: number): Cam
       meadowTex.dispose();
       pavingTex.dispose();
       detailTextures.dispose();
+      (roomInterior.group.userData.disposeTextures as (() => void) | undefined)?.();
       scene.traverse((obj) => {
         const mesh = obj as THREE.Mesh;
         if (mesh.geometry) mesh.geometry.dispose();
