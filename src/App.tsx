@@ -45,8 +45,9 @@ import {
   loadPendingSyncQueue,
   loadRecoverySnapshot,
   mergeAccounts,
+  removeCachedAccount,
   removePendingSyncItem,
-  saveCachedAccounts,
+  replaceCachedAccounts,
   saveCachedStageMode,
   saveRecoverySnapshot,
   SessionRecoverySnapshot,
@@ -817,6 +818,7 @@ export default function App() {
       completedAreasCount: number,
       isFinalArea: boolean
     ) => {
+      if (stage === 'post') return;
       const areaResult = calculateSingleAreaFeedback(stage, roomId, roomAnswers);
       setCompletedAreaFeedback({
         result: areaResult,
@@ -966,22 +968,36 @@ export default function App() {
   }, [flushPendingSyncQueue, isOnline, recoveryPrompt, showToast]);
 
   const handleListAccountsSafe = useCallback(async (): Promise<ParticipantAccount[]> => {
-    const cached = loadCachedAccounts();
+    const cachedActive = loadCachedAccounts().filter(
+      (acc) => acc.archiveStatus !== 'archived'
+    );
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      return cached;
+      return cachedActive;
     }
     try {
-      const remote = await listParticipantAccounts();
-      const merged = mergeAccounts(cached, remote);
-      saveCachedAccounts(merged);
+      const remoteActive = await listParticipantAccounts();
+      const pendingPreKeys = new Set(
+        loadPendingSyncQueue()
+          .filter((item) => item.kind === 'pre')
+          .map((item) => item.payload.accountKey)
+      );
+      const pendingLocalAccounts = cachedActive.filter((acc) =>
+        pendingPreKeys.has(acc.accountKey)
+      );
+      const merged = mergeAccounts(pendingLocalAccounts, remoteActive);
+      replaceCachedAccounts(merged);
       return merged;
     } catch {
-      return cached;
+      return cachedActive;
     }
   }, []);
 
   const handleLookupAccountSafe = useCallback(
-    async (name: string): Promise<ParticipantAccount | null> => {
+    async (
+      name: string,
+      options?: { includeArchived?: boolean }
+    ): Promise<ParticipantAccount | null> => {
+      const includeArchived = Boolean(options?.includeArchived);
       const normalized = name.trim().replace(/\s+/g, ' ').toLowerCase();
       const cached = loadCachedAccounts();
       const cachedMatch =
@@ -990,12 +1006,18 @@ export default function App() {
         ) ?? null;
 
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        if (!cachedMatch) return null;
+        if (!includeArchived && cachedMatch.archiveStatus === 'archived') return null;
         return cachedMatch;
       }
 
       try {
-        const remote = await lookupParticipantAccount(name);
+        const remote = await lookupParticipantAccount(name, { includeArchived: true });
         if (remote) {
+          if (remote.archiveStatus === 'archived') {
+            removeCachedAccount(remote.accountKey);
+            return includeArchived ? remote : null;
+          }
           const finalAcc =
             cachedMatch && cachedMatch.postCompleted && !remote.postCompleted
               ? { ...remote, postCompleted: true }
@@ -1003,8 +1025,19 @@ export default function App() {
           upsertCachedAccount(finalAcc);
           return finalAcc;
         }
-        return cachedMatch;
+        if (cachedMatch) {
+          const isPendingPre = loadPendingSyncQueue().some(
+            (item) => item.kind === 'pre' && item.payload.accountKey === cachedMatch.accountKey
+          );
+          if (isPendingPre && (includeArchived || cachedMatch.archiveStatus !== 'archived')) {
+            return cachedMatch;
+          }
+          removeCachedAccount(cachedMatch.accountKey);
+        }
+        return null;
       } catch {
+        if (!cachedMatch) return null;
+        if (!includeArchived && cachedMatch.archiveStatus === 'archived') return null;
         return cachedMatch;
       }
     },
@@ -1018,6 +1051,7 @@ export default function App() {
   const totalAnswered = rooms.reduce((sum, r) => sum + r.completedCount, 0);
   const isPlayingPhase = phase === 'pre_playing' || phase === 'post_playing';
   const activeStage: SimulationStage = phase === 'pre_playing' ? 'pre' : 'post';
+  const simulationInputPaused = Boolean(completedAreaFeedback || adminOpen || recoveryPrompt);
 
   return (
     <ErrorBoundary>
@@ -1032,6 +1066,7 @@ export default function App() {
           demographicsSnapshot={demographics}
           sessionResetKey={sessionResetKey}
           followCamera={followCamera}
+          inputPaused={simulationInputPaused}
           joystickRef={joystickRef}
           submitAnswerRef={submitAnswerRef}
           leaveRoomRef={leaveRoomRef}
@@ -1295,6 +1330,7 @@ export default function App() {
               elapsedMs={elapsedMs}
               demographics={demographics}
               toastMessage={toastMessage}
+              inputPaused={simulationInputPaused}
               joystickRef={joystickRef}
             />
 

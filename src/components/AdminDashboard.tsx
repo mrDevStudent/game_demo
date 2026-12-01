@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
   Archive,
@@ -8,6 +8,7 @@ import {
   Download,
   Edit3,
   FileCode2,
+  FileSpreadsheet,
   Loader2,
   Lock,
   LogIn,
@@ -39,6 +40,8 @@ import {
   SimulationModeMeta,
   subscribeArchiveRecords,
   subscribeToAuth,
+  syncArchivedParticipantAccounts,
+  toggleArchiveRecordStatus,
   updateArchiveRecord,
 } from '../services/firebaseArchive';
 import {
@@ -57,9 +60,14 @@ import {
 } from '../types';
 import {
   buildArchiveCohortSvg,
-  buildQuestReportSvg,
   downloadSvgFile,
 } from '../utils/svgReport';
+import {
+  buildArchiveCohortCsv,
+  buildArchiveCohortXlsx,
+  downloadCsvFile,
+  downloadXlsxFile,
+} from '../utils/spreadsheetExport';
 
 interface AdminDashboardProps {
   open: boolean;
@@ -159,6 +167,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return unsub;
   }, []);
 
+  const lastSyncedSignatureRef = useRef<string>('');
+
+  useEffect(() => {
+    if (!open || !authReady || !isAdmin || records.length === 0) return;
+    const signature = records
+      .map((r) => `${r.id}:${r.archiveStatus}:${r.accountKey ?? ''}`)
+      .join('|');
+    if (signature === lastSyncedSignatureRef.current) return;
+    lastSyncedSignatureRef.current = signature;
+    void syncArchivedParticipantAccounts(records);
+  }, [open, authReady, isAdmin, records]);
+
   useEffect(() => {
     if (!open || !authReady || !isAdmin) {
       return;
@@ -220,20 +240,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setEditError(null);
   }, [selectedRecord]);
 
-  const selectedSvg = useMemo(
-    () => (selectedRecord ? buildQuestReportSvg(selectedRecord) : ''),
-    [selectedRecord]
+  const activeRecords = useMemo(
+    () => records.filter((r) => r.archiveStatus === 'active'),
+    [records]
   );
 
-  const selectedSvgDataUri = useMemo(
-    () => (selectedSvg ? `data:image/svg+xml;utf8,${encodeURIComponent(selectedSvg)}` : ''),
-    [selectedSvg]
+  const cohortSvg = useMemo(
+    () => buildArchiveCohortSvg(records),
+    [records]
+  );
+
+  const cohortSvgDataUri = useMemo(
+    () => (cohortSvg ? `data:image/svg+xml;utf8,${encodeURIComponent(cohortSvg)}` : ''),
+    [cohortSvg]
   );
 
   if (!open) return null;
 
-  const activeCount = records.filter((r) => r.archiveStatus === 'active').length;
-  const archivedCount = records.filter((r) => r.archiveStatus === 'archived').length;
+  const activeCount = activeRecords.length;
+  const archivedCount = records.length - activeCount;
 
   const handleSignIn = async () => {
     setAuthBusy(true);
@@ -300,18 +325,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setSavingEdit(true);
     setEditError(null);
     try {
-      await updateArchiveRecord(
+      await toggleArchiveRecordStatus(
         selectedRecord.id,
-        {
-          demographics: selectedRecord.demographics,
-          character: selectedRecord.character,
-          preAnswers: selectedRecord.preAnswers,
-          answers: selectedRecord.answers,
-          surveyResponses: selectedRecord.surveyResponses,
-          archiveStatus: nextStatus,
-          adminNotes: selectedRecord.adminNotes,
-        },
-        authUser.email
+        nextStatus,
+        authUser.email,
+        selectedRecord.accountKey
       );
       setSaveFeedback(
         nextStatus === 'archived' ? 'Moved record to Archive.' : 'Restored record to Active.'
@@ -380,10 +398,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const handleCopySvg = async () => {
-    if (!selectedSvg) return;
+  const handleCopyCohortSvg = async () => {
+    if (!cohortSvg) return;
     try {
-      await navigator.clipboard.writeText(selectedSvg);
+      await navigator.clipboard.writeText(cohortSvg);
       setCopiedSvg(true);
       window.setTimeout(() => setCopiedSvg(false), 2000);
     } catch {
@@ -391,67 +409,68 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handleDownloadXlsx = () => {
+    const bytes = buildArchiveCohortXlsx(records);
+    downloadXlsxFile(
+      bytes,
+      `ethos-active-datasheet-${new Date().toISOString().slice(0, 10)}.xlsx`
+    );
+  };
+
+  const handleDownloadCsv = () => {
+    const csv = buildArchiveCohortCsv(records);
+    downloadCsvFile(
+      csv,
+      `ethos-active-datasheet-${new Date().toISOString().slice(0, 10)}.csv`
+    );
+  };
+
   return (
-    <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/70 backdrop-blur-xs p-3 sm:p-5">
-      <div className="w-full max-w-6xl h-[calc(100vh-1.5rem)] sm:h-[calc(100vh-2.5rem)] flex flex-col rounded-[24px] bg-white dark:bg-[#0D1B3E] shadow-2xl border border-slate-200/80 dark:border-[#2A4078] overflow-hidden text-slate-900 dark:text-slate-100 animate-deck-reveal">
+    <div className="fixed inset-0 z-50 w-full h-[100dvh] flex flex-col bg-white dark:bg-[#0D1B3E] overflow-hidden text-slate-900 dark:text-slate-100">
         {/* Top Bar */}
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-white/10 dark:border-[#2A4078] bg-[#111318] dark:bg-[#081330] px-5 py-3.5 text-white shrink-0">
+        <header className="flex items-center justify-between gap-3 border-b border-white/10 dark:border-[#2A4078] bg-[#111318] dark:bg-[#081330] px-4 sm:px-6 py-3 text-white shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <div className="h-9 w-9 rounded-xl bg-[#6D28D9] flex items-center justify-center shrink-0">
               <ShieldCheck className="w-5 h-5 text-white" />
             </div>
             <div className="min-w-0">
-              <div className="flex flex-wrap items-center gap-2">
-                <h2 className="font-display text-base sm:text-lg font-bold tracking-tight">
+              <div className="flex items-center gap-2 min-w-0">
+                <h2 className="font-display text-sm sm:text-lg font-bold tracking-tight truncate">
                   Admin Data Archive
                 </h2>
-                <span className="inline-flex items-center gap-1 text-[11px] font-medium text-amber-300">
+                <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-medium text-amber-300 whitespace-nowrap shrink-0">
                   <Lock className="w-3 h-3 shrink-0" />
                   <span>No-Delete Policy</span>
                 </span>
               </div>
               <p className="text-[11px] text-white/60 truncate">
                 {isAdmin && authUser?.email
-                  ? `Signed in as ${authUser.email} · Archive, Edit & Export SVG`
-                  : 'Authorized Researcher Access Only · Archive, Edit & SVG Export'}
+                  ? authUser.email
+                  : 'Authorized Researcher Access Only'}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            {isAdmin && filteredRecords.length > 0 && (
-              <button
-                type="button"
-                onClick={() =>
-                  downloadSvgFile(
-                    buildArchiveCohortSvg(filteredRecords),
-                    `campus-quest-cohort-${new Date().toISOString().slice(0, 10)}.svg`
-                  )
-                }
-                className="flex items-center gap-1.5 rounded-xl bg-white/10 border border-white/10 px-3 py-1.5 text-xs font-semibold text-white hover:bg-white/20 transition-colors whitespace-nowrap"
-              >
-                <Download className="w-3.5 h-3.5" />
-                <span>Cohort SVG ({filteredRecords.length})</span>
-              </button>
-            )}
+          <div className="flex items-center gap-2 shrink-0">
             {authUser && (
               <button
                 type="button"
                 onClick={handleSignOut}
                 disabled={authBusy}
-                className="flex items-center gap-1.5 rounded-xl bg-white/10 border border-white/10 px-3 py-1.5 text-xs font-semibold text-white/90 hover:bg-white/20 transition-colors whitespace-nowrap"
+                className="min-h-[40px] sm:min-h-[36px] flex items-center gap-1.5 rounded-xl bg-white/10 border border-white/15 px-3 py-1.5 text-xs font-semibold text-white/90 hover:bg-white/20 transition-colors whitespace-nowrap shrink-0"
               >
-                <LogOut className="w-3.5 h-3.5" />
-                <span>Sign Out</span>
+                <LogOut className="w-3.5 h-3.5 shrink-0" />
+                <span className="hidden sm:inline">Sign Out</span>
               </button>
             )}
             <button
               type="button"
               onClick={onClose}
-              aria-label="Close Admin Dashboard"
-              className="h-8 w-8 flex items-center justify-center rounded-xl bg-white/10 border border-white/10 text-white/85 hover:bg-white/20 transition-colors"
+              aria-label="Exit Admin Panel"
+              className="min-h-[42px] sm:min-h-[36px] flex items-center justify-center gap-1.5 rounded-xl bg-rose-600 hover:bg-rose-700 active:bg-rose-800 px-3.5 py-2 text-xs font-bold text-white shadow-sm transition-colors whitespace-nowrap shrink-0"
             >
-              <X className="w-4 h-4" />
+              <X className="w-4 h-4 shrink-0" />
+              <span>Exit</span>
             </button>
           </div>
         </header>
@@ -576,43 +595,89 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 )}
               </div>
 
-              <div className="flex items-center gap-1 rounded-2xl bg-[#F2F4F8] dark:bg-[#162856] p-1 shrink-0">
-                <button
-                  type="button"
-                  disabled={switchingStage}
-                  onClick={() => void handleStageSwitch('pre')}
-                  className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all whitespace-nowrap disabled:opacity-60 ${
-                    activeStage === 'pre'
-                      ? 'bg-[#6D28D9] text-white shadow-xs'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-white/70 dark:hover:bg-[#223972]'
-                  }`}
-                >
-                  {switchingStage && activeStage !== 'pre' && (
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                  )}
-                  <span>Pre-Simulation</span>
-                </button>
-                <button
-                  type="button"
-                  disabled={switchingStage}
-                  onClick={() => void handleStageSwitch('post')}
-                  className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all whitespace-nowrap disabled:opacity-60 ${
-                    activeStage === 'post'
-                      ? 'bg-emerald-600 text-white shadow-xs'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-white/70 dark:hover:bg-[#223972]'
-                  }`}
-                >
-                  {switchingStage && activeStage !== 'post' && (
-                    <Loader2 className="w-3 h-3 animate-spin" />
-                  )}
-                  <span>Post-Simulation</span>
-                </button>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <div className="flex items-center gap-1 rounded-2xl bg-[#F2F4F8] dark:bg-[#162856] p-1 shrink-0">
+                  <button
+                    type="button"
+                    disabled={switchingStage}
+                    onClick={() => void handleStageSwitch('pre')}
+                    className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all whitespace-nowrap disabled:opacity-60 ${
+                      activeStage === 'pre'
+                        ? 'bg-[#6D28D9] text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-white/70 dark:hover:bg-[#223972]'
+                    }`}
+                  >
+                    {switchingStage && activeStage !== 'pre' && (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    )}
+                    <span>Pre-Simulation</span>
+                  </button>
+                  <button
+                    type="button"
+                    disabled={switchingStage}
+                    onClick={() => void handleStageSwitch('post')}
+                    className={`flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition-all whitespace-nowrap disabled:opacity-60 ${
+                      activeStage === 'post'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white hover:bg-white/70 dark:hover:bg-[#223972]'
+                    }`}
+                  >
+                    {switchingStage && activeStage !== 'post' && (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    )}
+                    <span>Post-Simulation</span>
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleDownloadXlsx}
+                    className="flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-2 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors whitespace-nowrap"
+                  >
+                    <FileSpreadsheet className="w-3.5 h-3.5" />
+                    <span>Excel (.xlsx)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleDownloadCsv}
+                    className="flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#1E346E] transition-colors whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>Google Sheets (.csv)</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleCopyCohortSvg}
+                    className="flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#1E346E] transition-colors whitespace-nowrap"
+                  >
+                    {copiedSvg ? (
+                      <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span>{copiedSvg ? 'Copied SVG' : 'Copy SVG'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      downloadSvgFile(
+                        cohortSvg,
+                        `ethos-active-datasheet-${new Date().toISOString().slice(0, 10)}.svg`
+                      )
+                    }
+                    className="flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#1E346E] transition-colors whitespace-nowrap"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    <span>SVG ({activeCount})</span>
+                  </button>
+                </div>
               </div>
             </div>
 
-            <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[320px_1fr]">
+            <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[340px_1fr] overflow-y-auto lg:overflow-hidden">
             {/* Left Sidebar: Archive Records List */}
-            <aside className="border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-[#2A4078] bg-white dark:bg-[#0D1B3E] flex flex-col min-h-0 max-h-72 lg:max-h-none">
+            <aside className="border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-[#2A4078] bg-white dark:bg-[#0D1B3E] flex flex-col min-h-0 max-h-72 lg:max-h-none shrink-0">
               <div className="p-3.5 border-b border-slate-200 dark:border-[#2A4078] space-y-2.5">
                 <div className="relative">
                   <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
@@ -725,9 +790,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </aside>
 
             {/* Right Pane: Inspector, Edit Form & SVG Download */}
-            <main className="flex-1 overflow-y-auto studio-scroll p-4 sm:p-6">
+            <main className="flex-1 lg:overflow-y-auto studio-scroll p-4 sm:p-6">
+              <div className="space-y-5 max-w-5xl mx-auto">
               {!selectedRecord ? (
-                <div className="h-full flex flex-col items-center justify-center text-center p-8 text-slate-500 dark:text-slate-400">
+                <div className="rounded-2xl bg-white dark:bg-[#0D1B3E] border border-slate-200 dark:border-[#2A4078] p-8 flex flex-col items-center justify-center text-center text-slate-500 dark:text-slate-400">
                   <FileCode2 className="w-10 h-10 text-slate-300 dark:text-slate-600 mb-3" />
                   <p className="text-sm font-semibold text-slate-700 dark:text-slate-200">No Participant Record Selected</p>
                   <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-sm">
@@ -735,7 +801,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </p>
                 </div>
               ) : (
-                <div className="space-y-5 max-w-4xl mx-auto">
+                <div className="space-y-5">
                   {/* Action Header */}
                   <div className="rounded-2xl bg-white dark:bg-[#0D1B3E] border border-slate-200 dark:border-[#2A4078] p-4 sm:p-5 shadow-sm flex flex-wrap items-center justify-between gap-3">
                     <div>
@@ -798,33 +864,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       >
                         <Edit3 className="w-3.5 h-3.5" />
                         <span>{editing ? 'Close Editor' : 'Edit Record'}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={handleCopySvg}
-                        className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-2 text-xs font-semibold text-slate-700 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#1E346E] transition-colors whitespace-nowrap"
-                      >
-                        {copiedSvg ? (
-                          <Check className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400" />
-                        ) : (
-                          <Copy className="w-3.5 h-3.5" />
-                        )}
-                        <span>{copiedSvg ? 'Copied SVG' : 'Copy SVG'}</span>
-                      </button>
-
-                      <button
-                        type="button"
-                        onClick={() =>
-                          downloadSvgFile(
-                            selectedSvg,
-                            `campus-quest-${selectedRecord.participant}.svg`
-                          )
-                        }
-                        className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 transition-colors whitespace-nowrap"
-                      >
-                        <Download className="w-3.5 h-3.5" />
-                        <span>Download SVG</span>
                       </button>
                     </div>
                   </div>
@@ -1216,37 +1255,67 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </div>
                   )}
 
-                  {/* SVG Report Preview */}
-                  <div className="rounded-2xl bg-white dark:bg-[#0D1B3E] border border-slate-200 dark:border-[#2A4078] p-4 shadow-sm space-y-3">
-                    <div className="flex items-center justify-between">
-                      <h3 className="text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">
-                        Generated SVG Report Preview
-                      </h3>
-                      <span className="text-[11px] text-slate-400 dark:text-slate-400">
-                        {formatGenderDisplay(selectedRecord.demographics.gender, selectedRecord.demographics.genderOther)} · Pre {calculatePreScorePercent(selectedRecord.preAnswers)}% ·{' '}
-                        {selectedRecord.stageStatus === 'pre_completed'
-                          ? 'Post Pending'
-                          : `Post ${calculatePostScorePercent(selectedRecord.answers)}%`}
-                        {(selectedRecord.surveyResponses?.length ?? 0) > 0
-                          ? ` · Part IV ${calculatePart4Mean(selectedRecord.surveyResponses)!.toFixed(2)}/5`
-                          : ''}
-                      </span>
-                    </div>
-                    <div className="rounded-xl border border-slate-200 dark:border-[#2A4078] bg-slate-100 dark:bg-[#081330] p-2 overflow-hidden">
-                      <img
-                        src={selectedSvgDataUri}
-                        alt={`SVG report preview for participant ${selectedRecord.participant}`}
-                        className="w-full h-auto rounded-lg"
-                      />
-                    </div>
-                  </div>
                 </div>
               )}
+
+                  {/* Whole Active Cohort Master Data Sheet SVG Preview (Always shown even if 0 accounts) */}
+                  {cohortSvgDataUri && (
+                    <div className="rounded-2xl bg-white dark:bg-[#0D1B3E] border border-slate-200 dark:border-[#2A4078] p-4 shadow-sm space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h3 className="text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                            Active Cohort Master Data Sheet SVG ({activeCount} Active · {archivedCount} Archived Excluded)
+                          </h3>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            Includes demographics, right/wrong totals, area breakdown, Pre &amp; Post Q1–Q20 multiple-choice answers, and Part IV survey ratings.
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={handleDownloadXlsx}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 transition-colors whitespace-nowrap"
+                          >
+                            <FileSpreadsheet className="w-3.5 h-3.5" />
+                            <span>Excel (.xlsx)</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={handleDownloadCsv}
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#1E346E] transition-colors whitespace-nowrap"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Google Sheets (.csv)</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              downloadSvgFile(
+                                cohortSvg,
+                                `ethos-active-datasheet-${new Date().toISOString().slice(0, 10)}.svg`
+                              )
+                            }
+                            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#1E346E] transition-colors whitespace-nowrap"
+                          >
+                            <Download className="w-3.5 h-3.5" />
+                            <span>Download SVG ({activeCount})</span>
+                          </button>
+                        </div>
+                      </div>
+                      <div className="rounded-xl border border-slate-200 dark:border-[#2A4078] bg-slate-100 dark:bg-[#081330] p-2 overflow-x-auto">
+                        <img
+                          src={cohortSvgDataUri}
+                          alt={`Master active cohort data sheet SVG covering ${activeCount} active participants`}
+                          className="w-full min-w-[780px] h-auto rounded-lg"
+                        />
+                      </div>
+                    </div>
+                  )}
+              </div>
             </main>
             </div>
           </div>
         )}
-      </div>
     </div>
   );
 };

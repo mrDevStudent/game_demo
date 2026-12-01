@@ -5,10 +5,8 @@ import {
   calculatePreScorePercent,
   CAMPUS_ROOMS,
 } from '../data/questionnaires';
-import { calculateAreaFeedbackResults } from '../data/areaFeedback';
-import { AreaFeedbackCard } from './AreaFeedbackCard';
 import { calculatePart4Mean } from '../data/part4Survey';
-import { formatGenderDisplay, QuestResult, RoomId } from '../types';
+import { formatGenderDisplay, QuestResult } from '../types';
 
 interface CompletionSummaryProps {
   result: QuestResult;
@@ -33,8 +31,6 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
   onRestart,
 }) => {
   const [responseTab, setResponseTab] = useState<'pre' | 'post' | 'survey'>('post');
-  const [feedbackStageTab, setFeedbackStageTab] = useState<'post' | 'pre'>('post');
-  const [selectedArea, setSelectedArea] = useState<RoomId | 'all'>('classroom');
   const preScorePercent =
     result.preScorePercentOverride ?? calculatePreScorePercent(result.preAnswers);
   const preAnsweredCount =
@@ -44,17 +40,6 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
   const postScorePercent = calculatePostScorePercent(result.answers);
   const surveyResponses = result.surveyResponses ?? [];
   const surveyMean = calculatePart4Mean(surveyResponses);
-  const postAreaFeedbackList = calculateAreaFeedbackResults('post', result.answers);
-  const preAreaFeedbackList =
-    result.preAnswers.length > 0 ? calculateAreaFeedbackResults('pre', result.preAnswers) : [];
-  const activeFeedbackList =
-    feedbackStageTab === 'pre' && preAreaFeedbackList.length > 0
-      ? preAreaFeedbackList
-      : postAreaFeedbackList;
-  const visibleAreaFeedback =
-    selectedArea === 'all'
-      ? activeFeedbackList
-      : activeFeedbackList.filter((item) => item.roomId === selectedArea);
 
   return (
     <div className="fixed inset-0 z-20 flex items-center justify-center px-3 pb-3 pt-16 sm:p-5 pointer-events-none">
@@ -186,79 +171,6 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
                 .map((id) => CAMPUS_ROOMS.find((r) => r.id === id)?.name ?? id)
                 .join(' → ')}
             </span>
-          </div>
-        </div>
-
-        {/* Per-Area Score & Automated System Feedback */}
-        <div className="mb-5">
-          <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
-            <div className="flex flex-wrap items-center gap-2">
-              <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
-                Area Score &amp; System Feedback
-              </p>
-              {preAreaFeedbackList.length > 0 && (
-                <div className="inline-flex rounded-lg bg-[#F2F4F8] dark:bg-[#162856] p-0.5 text-[11px] font-semibold">
-                  <button
-                    type="button"
-                    onClick={() => setFeedbackStageTab('post')}
-                    className={`rounded-md px-2 py-0.5 transition-colors whitespace-nowrap ${
-                      feedbackStageTab === 'post'
-                        ? 'bg-emerald-600 text-white'
-                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
-                    }`}
-                  >
-                    Post-Test
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setFeedbackStageTab('pre')}
-                    className={`rounded-md px-2 py-0.5 transition-colors whitespace-nowrap ${
-                      feedbackStageTab === 'pre'
-                        ? 'bg-[#6D28D9] text-white'
-                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
-                    }`}
-                  >
-                    Pre-Test
-                  </button>
-                </div>
-              )}
-            </div>
-
-            <div className="inline-flex flex-wrap gap-1 rounded-xl bg-[#F2F4F8] dark:bg-[#162856] p-1 text-[11px] font-semibold">
-              {activeFeedbackList.map((item) => (
-                <button
-                  key={item.roomId}
-                  type="button"
-                  onClick={() => setSelectedArea(item.roomId)}
-                  className={`rounded-lg px-2 py-1 transition-colors whitespace-nowrap ${
-                    selectedArea === item.roomId
-                      ? feedbackStageTab === 'pre' && preAreaFeedbackList.length > 0
-                        ? 'bg-[#6D28D9] text-white shadow-xs'
-                        : 'bg-emerald-600 text-white shadow-xs'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
-                  }`}
-                >
-                  {item.areaLabel} ({item.percent}%)
-                </button>
-              ))}
-              <button
-                type="button"
-                onClick={() => setSelectedArea('all')}
-                className={`rounded-lg px-2 py-1 transition-colors whitespace-nowrap ${
-                  selectedArea === 'all'
-                    ? 'bg-[#111318] dark:bg-[#6D28D9] text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
-                }`}
-              >
-                All 4
-              </button>
-            </div>
-          </div>
-
-          <div className="space-y-3">
-            {visibleAreaFeedback.map((item) => (
-              <AreaFeedbackCard key={`${item.stage}_${item.roomId}`} result={item} compact />
-            ))}
           </div>
         </div>
 

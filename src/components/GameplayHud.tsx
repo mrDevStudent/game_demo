@@ -25,6 +25,7 @@ interface GameplayHudProps {
   elapsedMs: number;
   demographics: DemographicsData;
   toastMessage: string | null;
+  inputPaused?: boolean;
   joystickRef: React.MutableRefObject<JoystickInput>;
 }
 
@@ -43,6 +44,7 @@ export const GameplayHud: React.FC<GameplayHudProps> = ({
   elapsedMs,
   demographics,
   toastMessage,
+  inputPaused = false,
   joystickRef,
 }) => {
   const isPre = stage === 'pre';
@@ -122,14 +124,20 @@ export const GameplayHud: React.FC<GameplayHudProps> = ({
 
   useEffect(() => {
     const onBlur = () => {
-      pointerIdRef.current = null;
-      joystickRef.current.active = false;
-      joystickRef.current.x = 0;
-      joystickRef.current.y = 0;
+      resetStick();
     };
     window.addEventListener('blur', onBlur);
-    return () => window.removeEventListener('blur', onBlur);
+    return () => {
+      window.removeEventListener('blur', onBlur);
+      resetStick();
+    };
   }, [joystickRef]);
+
+  useEffect(() => {
+    if (campusMode === 'seated_first_person' || inputPaused) {
+      resetStick();
+    }
+  }, [campusMode, inputPaused]);
 
   const instructionText =
     campusMode === 'outdoor'
@@ -327,7 +335,7 @@ export const GameplayHud: React.FC<GameplayHudProps> = ({
         )}
 
       {/* Virtual Joystick on Touch Devices */}
-      {campusMode !== 'seated_first_person' && showTouchPad && (
+      {campusMode !== 'seated_first_person' && !inputPaused && showTouchPad && (
         <div
           ref={stickRef}
           onPointerDown={(e) => {

@@ -188,6 +188,7 @@ export interface ParticipantAccount {
   preAnsweredCount: number;
   preDurationMs: number;
   postCompleted: boolean;
+  archiveStatus?: ArchiveStatus;
   createdAtMs?: number;
   updatedAtMs?: number;
 }

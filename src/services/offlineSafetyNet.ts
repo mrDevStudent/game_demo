@@ -232,6 +232,28 @@ export function saveCachedAccounts(accounts: ParticipantAccount[]): void {
   }
 }
 
+export function replaceCachedAccounts(accounts: ParticipantAccount[]): void {
+  if (!isStorageAvailable()) return;
+  try {
+    const sorted = [...accounts].sort((a, b) =>
+      a.demographics.name.localeCompare(b.demographics.name, undefined, { sensitivity: 'base' })
+    );
+    window.localStorage.setItem(ACCOUNTS_CACHE_KEY, JSON.stringify(sorted));
+  } catch {
+    // Ignore
+  }
+}
+
+export function removeCachedAccount(accountKey: string): void {
+  if (!isStorageAvailable()) return;
+  try {
+    const remaining = loadCachedAccounts().filter((a) => a.accountKey !== accountKey);
+    window.localStorage.setItem(ACCOUNTS_CACHE_KEY, JSON.stringify(remaining));
+  } catch {
+    // Ignore
+  }
+}
+
 export function upsertCachedAccount(account: ParticipantAccount): void {
   if (!isStorageAvailable()) return;
   try {
@@ -263,6 +285,7 @@ export function mergeAccounts(
       map.set(item.accountKey, {
         ...item,
         postCompleted: item.postCompleted || prev.postCompleted,
+        archiveStatus: item.archiveStatus ?? prev.archiveStatus ?? 'active',
       });
     }
   }

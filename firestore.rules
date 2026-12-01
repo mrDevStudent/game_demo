@@ -90,6 +90,7 @@ service cloud.firestore {
           'preAnsweredCount',
           'preDurationMs',
           'postCompleted',
+          'archiveStatus',
           'createdAt',
           'updatedAt'
         ])
@@ -105,7 +106,15 @@ service cloud.firestore {
         && data.preAnsweredCount is number && data.preAnsweredCount == 20
         && data.preDurationMs is number && data.preDurationMs >= 0 && data.preDurationMs <= 7200000
         && data.postCompleted is bool
+        && (!('archiveStatus' in data) || (data.archiveStatus == 'active' || data.archiveStatus == 'archived'))
         && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidArchiveStatusUpdate(data) {
+      return data.keys().hasAll(['archiveStatus', 'editedBy', 'updatedAt'])
+        && (data.archiveStatus == 'active' || data.archiveStatus == 'archived')
+        && data.editedBy is string && data.editedBy.size() >= 3 && data.editedBy.size() <= 160
         && data.updatedAt is timestamp;
     }
 
@@ -165,7 +174,7 @@ service cloud.firestore {
         && data.totalAnswered is number && data.totalAnswered >= 0 && data.totalAnswered <= 20
         && data.roomOrder is list && data.roomOrder.size() <= 4
         && (data.roomOrder.size() == 0 || data.roomOrder[0] is string)
-        && (!('preAnswers' in data) || (data.preAnswers is list && data.preAnswers.size() >= 1 && data.preAnswers.size() <= 20 && data.preAnswers[0] is map))
+        && (!('preAnswers' in data) || (data.preAnswers is list && data.preAnswers.size() <= 20 && (data.preAnswers.size() == 0 || data.preAnswers[0] is map)))
         && data.answers is list && data.answers.size() <= 20
         && (data.answers.size() == 0 || data.answers[0] is map)
         && (!('surveyResponses' in data) || (data.surveyResponses is list && data.surveyResponses.size() <= 20 && (data.surveyResponses.size() == 0 || data.surveyResponses[0] is map)))
@@ -217,6 +226,8 @@ service cloud.firestore {
         && isValidParticipantAccount(incoming())
         && incoming().accountKey == accountKey
         && incoming().postCompleted == false
+        && ('archiveStatus' in incoming())
+        && incoming().archiveStatus == 'active'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && existsAfter(/databases/$(database)/documents/questSubmissions/$(incoming().submissionId))
@@ -235,19 +246,23 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Stage 2: Atomic Post-Simulation + Part IV Survey completion update
+          // Stage 2: Atomic Post-Simulation + Part IV Survey completion update (active accounts only)
           (
             existing().postCompleted == false
+            && (!('archiveStatus' in existing()) || existing().archiveStatus == 'active')
+            && (!('archiveStatus' in existing())
+              ? !('archiveStatus' in incoming())
+              : (('archiveStatus' in incoming()) && incoming().archiveStatus == existing().archiveStatus))
             && incoming().diff(existing()).affectedKeys().hasOnly(['postCompleted', 'character', 'updatedAt'])
             && incoming().postCompleted == true
             && incoming().demographics == existing().demographics
             && getAfter(/databases/$(database)/documents/questSubmissions/$(existing().submissionId)).data.stageStatus == 'completed'
           )
           ||
-          // Admin edit from Dashboard
+          // Admin edit & archive status sync from Dashboard
           (
             isAdmin()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['demographics', 'character', 'updatedAt'])
+            && incoming().diff(existing()).affectedKeys().hasOnly(['demographics', 'character', 'archiveStatus', 'updatedAt'])
             && incoming().postCompleted == existing().postCompleted
           )
         );
@@ -285,77 +300,90 @@ service cloud.firestore {
         && getAfter(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey)).data.postCompleted == false;
 
       allow update: if isValidId(submissionId)
-        && isValidSubmissionPayload(incoming())
-        && incoming().participant == existing().participant
-        && (!('accountKey' in existing()) || ('accountKey' in incoming() && incoming().accountKey == existing().accountKey))
-        && (!('preDurationMs' in existing()) || ('preDurationMs' in incoming() && incoming().preDurationMs == existing().preDurationMs))
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
         && (
-          // Stage 2: Atomic Post-Simulation + Part IV Survey completion update
-          (
-            ('stageStatus' in existing())
-            && existing().stageStatus == 'pre_completed'
-            && ('stageStatus' in incoming())
-            && incoming().stageStatus == 'completed'
-            && ('accountKey' in existing())
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'stageStatus',
-              'character',
-              'durationMs',
-              'surveyDurationMs',
-              'totalAnswered',
-              'roomOrder',
-              'answers',
-              'surveyResponses',
-              'moveTimeMs',
-              'events',
-              'samples',
-              'updatedAt'
-            ])
-            && (!('preAnswers' in existing()) || ('preAnswers' in incoming() && incoming().preAnswers == existing().preAnswers))
-            && incoming().totalAnswered == 20
-            && incoming().answers.size() == 20
-            && ('surveyDurationMs' in incoming())
-            && ('surveyResponses' in incoming())
-            && incoming().surveyResponses.size() == 20
-            && incoming().roomOrder.size() >= 1
-            && incoming().demographics == existing().demographics
-            && incoming().archiveStatus == existing().archiveStatus
-            && incoming().adminNotes == existing().adminNotes
-            && incoming().editedBy == existing().editedBy
-            && exists(/databases/$(database)/documents/participantAccounts/$(existing().accountKey))
-            && get(/databases/$(database)/documents/participantAccounts/$(existing().accountKey)).data.submissionId == submissionId
-            && getAfter(/databases/$(database)/documents/participantAccounts/$(existing().accountKey)).data.postCompleted == true
-          )
-          ||
-          // Admin-only archive & correction update
+          // Admin-only archive status toggle (supports legacy documents from older schema versions)
           (
             isAdmin()
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'demographics',
-              'character',
-              'preAnswers',
-              'answers',
-              'surveyResponses',
-              'archiveStatus',
-              'adminNotes',
-              'editedBy',
-              'updatedAt'
-            ])
-            && (!('stageStatus' in existing()) || ('stageStatus' in incoming() && incoming().stageStatus == existing().stageStatus))
-            && (!('preAnswers' in existing()) || ('preAnswers' in incoming() && incoming().preAnswers.size() == existing().preAnswers.size()))
-            && (!('surveyDurationMs' in existing()) || ('surveyDurationMs' in incoming() && incoming().surveyDurationMs == existing().surveyDurationMs))
-            && (!('surveyResponses' in existing()) || ('surveyResponses' in incoming() && incoming().surveyResponses.size() == existing().surveyResponses.size()))
-            && incoming().durationMs == existing().durationMs
-            && incoming().totalAnswered == existing().totalAnswered
-            && incoming().roomOrder == existing().roomOrder
-            && incoming().answers.size() == existing().answers.size()
-            && (!('distance' in existing()) || ('distance' in incoming() && incoming().distance == existing().distance))
-            && incoming().moveTimeMs == existing().moveTimeMs
-            && incoming().events == existing().events
-            && incoming().samples == existing().samples
+            && isValidArchiveStatusUpdate(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['archiveStatus', 'editedBy', 'updatedAt'])
             && incoming().editedBy == request.auth.token.email
+            && incoming().updatedAt == request.time
+          )
+          ||
+          (
+            isValidSubmissionPayload(incoming())
+            && incoming().participant == existing().participant
+            && (!('accountKey' in existing()) || ('accountKey' in incoming() && incoming().accountKey == existing().accountKey))
+            && (!('preDurationMs' in existing()) || ('preDurationMs' in incoming() && incoming().preDurationMs == existing().preDurationMs))
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && (
+              // Stage 2: Atomic Post-Simulation + Part IV Survey completion update
+              (
+                ('stageStatus' in existing())
+                && existing().stageStatus == 'pre_completed'
+                && ('stageStatus' in incoming())
+                && incoming().stageStatus == 'completed'
+                && ('accountKey' in existing())
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'stageStatus',
+                  'character',
+                  'durationMs',
+                  'surveyDurationMs',
+                  'totalAnswered',
+                  'roomOrder',
+                  'answers',
+                  'surveyResponses',
+                  'moveTimeMs',
+                  'events',
+                  'samples',
+                  'updatedAt'
+                ])
+                && (!('preAnswers' in existing()) || ('preAnswers' in incoming() && incoming().preAnswers == existing().preAnswers))
+                && incoming().totalAnswered == 20
+                && incoming().answers.size() == 20
+                && ('surveyDurationMs' in incoming())
+                && ('surveyResponses' in incoming())
+                && incoming().surveyResponses.size() == 20
+                && incoming().roomOrder.size() >= 1
+                && incoming().demographics == existing().demographics
+                && incoming().archiveStatus == existing().archiveStatus
+                && incoming().adminNotes == existing().adminNotes
+                && incoming().editedBy == existing().editedBy
+                && exists(/databases/$(database)/documents/participantAccounts/$(existing().accountKey))
+                && get(/databases/$(database)/documents/participantAccounts/$(existing().accountKey)).data.submissionId == submissionId
+                && getAfter(/databases/$(database)/documents/participantAccounts/$(existing().accountKey)).data.postCompleted == true
+              )
+              ||
+              // Admin-only archive & correction update
+              (
+                isAdmin()
+                && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'demographics',
+                  'character',
+                  'preAnswers',
+                  'answers',
+                  'surveyResponses',
+                  'archiveStatus',
+                  'adminNotes',
+                  'editedBy',
+                  'updatedAt'
+                ])
+                && (!('stageStatus' in existing()) || ('stageStatus' in incoming() && incoming().stageStatus == existing().stageStatus))
+                && (!('preAnswers' in existing()) || ('preAnswers' in incoming() && incoming().preAnswers.size() == existing().preAnswers.size()))
+                && (!('surveyDurationMs' in existing()) || ('surveyDurationMs' in incoming() && incoming().surveyDurationMs == existing().surveyDurationMs))
+                && (!('surveyResponses' in existing()) || ('surveyResponses' in incoming() && incoming().surveyResponses.size() == existing().surveyResponses.size()))
+                && incoming().durationMs == existing().durationMs
+                && incoming().totalAnswered == existing().totalAnswered
+                && incoming().roomOrder == existing().roomOrder
+                && incoming().answers.size() == existing().answers.size()
+                && (!('distance' in existing()) || ('distance' in incoming() && incoming().distance == existing().distance))
+                && incoming().moveTimeMs == existing().moveTimeMs
+                && incoming().events == existing().events
+                && incoming().samples == existing().samples
+                && incoming().editedBy == request.auth.token.email
+              )
+            )
           )
         );
 

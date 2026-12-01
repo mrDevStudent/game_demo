@@ -31,7 +31,10 @@ interface DemographicsLandingProps {
   initialData: DemographicsData | null;
   onAvatarChange: (avatar: AvatarGender) => void;
   onListAccounts: () => Promise<ParticipantAccount[]>;
-  onLookupAccount: (name: string) => Promise<ParticipantAccount | null>;
+  onLookupAccount: (
+    name: string,
+    options?: { includeArchived?: boolean }
+  ) => Promise<ParticipantAccount | null>;
   onSubmitPreRegistration: (data: DemographicsData) => void;
   onResumePostAccount: (account: ParticipantAccount) => void;
   onRetryModels?: () => void;
@@ -123,10 +126,15 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
     };
   }, [dropdownOpen]);
 
+  const activeAccounts = useMemo(
+    () => registeredAccounts.filter((acc) => acc.archiveStatus !== 'archived'),
+    [registeredAccounts]
+  );
+
   const filteredAccounts = useMemo(() => {
     const q = loginName.trim().toLowerCase();
-    if (!q) return registeredAccounts;
-    return registeredAccounts
+    if (!q) return activeAccounts;
+    return activeAccounts
       .filter((acc) => {
         const nameMatch = acc.demographics.name.toLowerCase().includes(q);
         const sectionMatch = acc.demographics.section.toLowerCase().includes(q);
@@ -141,7 +149,7 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
           sensitivity: 'base',
         });
       });
-  }, [loginName, registeredAccounts]);
+  }, [activeAccounts, loginName]);
 
   useEffect(() => {
     if (filteredAccounts.length === 0) {
@@ -206,9 +214,13 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
     setErrorMsg(null);
     setCheckingName(true);
     try {
-      const existing = await onLookupAccount(trimmedName);
+      const existing = await onLookupAccount(trimmedName, { includeArchived: true });
       if (existing) {
-        if (existing.postCompleted) {
+        if (existing.archiveStatus === 'archived') {
+          setErrorMsg(
+            `"${existing.demographics.name}" is linked to an archived record. Please add a middle initial or suffix to register a new session.`
+          );
+        } else if (existing.postCompleted) {
           setErrorMsg(
             `"${existing.demographics.name}" has already completed both Pre-Simulation and Post-Simulation.`
           );
@@ -249,10 +261,10 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
     setFoundAccount(null);
     setLookingUp(true);
     try {
-      const account = await onLookupAccount(trimmed);
-      if (!account) {
+      const account = await onLookupAccount(trimmed, { includeArchived: false });
+      if (!account || account.archiveStatus === 'archived') {
         setLoginError(
-          'No registered Pre-Simulation account matched that name. Check spelling or complete Pre-Simulation first.'
+          'No active Pre-Simulation account matched that name. Check spelling or ask an administrator if your record was archived.'
         );
         return;
       }
@@ -568,11 +580,11 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                   >
                     Registered Full Name <span className="text-rose-600 dark:text-rose-400">*</span>
                   </label>
-                  {registeredAccounts.length > 0 && (
+                  {activeAccounts.length > 0 && (
                     <span className="text-[11px] font-mono-tabular text-slate-400 dark:text-slate-400">
                       {loginName.trim()
-                        ? `${filteredAccounts.length} of ${registeredAccounts.length} matching`
-                        : `${registeredAccounts.length} registered`}
+                        ? `${filteredAccounts.length} of ${activeAccounts.length} matching`
+                        : `${activeAccounts.length} active`}
                     </span>
                   )}
                 </div>
@@ -719,9 +731,9 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                       </div>
                     ) : filteredAccounts.length === 0 ? (
                       <div className="px-4 py-4 text-xs text-slate-500 dark:text-slate-300">
-                        {registeredAccounts.length === 0
-                          ? 'No Pre-Simulation accounts found yet.'
-                          : 'No matching names found. Check spelling or click Find Account.'}
+                        {activeAccounts.length === 0
+                          ? 'No active Pre-Simulation accounts found yet.'
+                          : 'No matching active names found. Check spelling or click Find Account.'}
                       </div>
                     ) : (
                       filteredAccounts.map((acc, index) => {

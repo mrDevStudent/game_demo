@@ -355,12 +355,16 @@ function docToParticipantAccount(
     preAnsweredCount: Number(data.preAnsweredCount ?? 20),
     preDurationMs: Number(data.preDurationMs ?? 0),
     postCompleted: Boolean(data.postCompleted),
+    archiveStatus: data.archiveStatus === 'archived' ? 'archived' : 'active',
     createdAtMs: toMillis(data.createdAt),
     updatedAtMs: toMillis(data.updatedAt),
   };
 }
 
-export async function lookupParticipantAccount(name: string): Promise<ParticipantAccount | null> {
+export async function lookupParticipantAccount(
+  name: string,
+  options?: { includeArchived?: boolean }
+): Promise<ParticipantAccount | null> {
   const normalized = normalizeParticipantName(name);
   if (!normalized) return null;
   const accountKey = await computeParticipantAccountKey(normalized);
@@ -368,7 +372,11 @@ export async function lookupParticipantAccount(name: string): Promise<Participan
   try {
     const snap = await getDoc(doc(db, ACCOUNTS_COLLECTION, accountKey));
     if (!snap.exists()) return null;
-    return docToParticipantAccount(snap.data(), accountKey);
+    const account = docToParticipantAccount(snap.data(), accountKey);
+    if (!options?.includeArchived && account.archiveStatus === 'archived') {
+      return null;
+    }
+    return account;
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
@@ -384,6 +392,7 @@ export async function listParticipantAccounts(): Promise<ParticipantAccount[]> {
     const snapshot = await getDocs(q);
     return snapshot.docs
       .map((d) => docToParticipantAccount(d.data(), d.id))
+      .filter((acc) => acc.archiveStatus !== 'archived')
       .sort((a, b) =>
         a.demographics.name.localeCompare(b.demographics.name, undefined, {
           sensitivity: 'base',
@@ -433,6 +442,7 @@ export async function savePreSimulationAccount(preResult: PreSimulationResult): 
     preAnsweredCount: 20,
     preDurationMs: cleanPreDuration,
     postCompleted: false,
+    archiveStatus: 'active' as ArchiveStatus,
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   });
@@ -569,6 +579,89 @@ export function subscribeArchiveRecords(
   );
 }
 
+export async function toggleArchiveRecordStatus(
+  id: string,
+  archiveStatus: ArchiveStatus,
+  editorEmail: string,
+  accountKey?: string
+): Promise<void> {
+  const path = `${COLLECTION_NAME}/${id}`;
+  try {
+    let shouldUpdateAccount = false;
+    if (accountKey) {
+      const accountSnap = await getDoc(doc(db, ACCOUNTS_COLLECTION, accountKey));
+      shouldUpdateAccount = accountSnap.exists();
+    }
+
+    const batch = writeBatch(db);
+    batch.update(doc(db, COLLECTION_NAME, id), {
+      archiveStatus,
+      editedBy: editorEmail.trim().slice(0, 160),
+      updatedAt: serverTimestamp(),
+    });
+    if (shouldUpdateAccount && accountKey) {
+      batch.update(doc(db, ACCOUNTS_COLLECTION, accountKey), {
+        archiveStatus,
+        updatedAt: serverTimestamp(),
+      });
+    }
+    await batch.commit();
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function syncArchivedParticipantAccounts(
+  records: QuestArchiveRecord[]
+): Promise<void> {
+  if (records.length === 0) return;
+  const byAccountKey = new Map<string, QuestArchiveRecord>();
+  const bySubmissionId = new Map<string, QuestArchiveRecord>();
+  for (const r of records) {
+    if (r.accountKey) byAccountKey.set(r.accountKey, r);
+    bySubmissionId.set(r.id, r);
+  }
+
+  try {
+    const snapshot = await getDocs(
+      query(collection(db, ACCOUNTS_COLLECTION), limit(1000))
+    );
+    const updates: Array<{ accountKey: string; archiveStatus: ArchiveStatus }> = [];
+    for (const d of snapshot.docs) {
+      const data = d.data();
+      const matched =
+        byAccountKey.get(d.id) ??
+        (typeof data.submissionId === 'string'
+          ? bySubmissionId.get(data.submissionId)
+          : undefined);
+      if (!matched) continue;
+      const currentStatus: ArchiveStatus =
+        data.archiveStatus === 'archived' ? 'archived' : 'active';
+      const hasExplicitStatus =
+        data.archiveStatus === 'active' || data.archiveStatus === 'archived';
+      if (currentStatus !== matched.archiveStatus || (!hasExplicitStatus && matched.archiveStatus === 'archived')) {
+        updates.push({
+          accountKey: d.id,
+          archiveStatus: matched.archiveStatus,
+        });
+      }
+    }
+
+    for (let i = 0; i < updates.length; i += 400) {
+      const batch = writeBatch(db);
+      for (const item of updates.slice(i, i + 400)) {
+        batch.update(doc(db, ACCOUNTS_COLLECTION, item.accountKey), {
+          archiveStatus: item.archiveStatus,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+  } catch {
+    // Best-effort admin backfill; ignore transient errors
+  }
+}
+
 export async function updateArchiveRecord(
   id: string,
   updates: {
@@ -589,14 +682,18 @@ export async function updateArchiveRecord(
     gender === 'other'
       ? (updates.demographics.genderOther || 'Unspecified').trim().slice(0, 60)
       : '';
+  const safeConsentTimestamp =
+    updates.demographics.consentTimestamp.trim().length >= 10
+      ? updates.demographics.consentTimestamp.trim().slice(0, 40)
+      : new Date().toISOString().slice(0, 40);
   const normalizedDemographics = {
-    name: updates.demographics.name.trim().slice(0, 80),
-    age: Math.min(99, Math.max(7, Math.round(updates.demographics.age))),
+    name: (updates.demographics.name.trim() || 'Anonymous').slice(0, 80),
+    age: Math.min(99, Math.max(7, Math.round(updates.demographics.age || 18))),
     gender,
     genderOther,
-    section: updates.demographics.section.trim().slice(0, 60),
+    section: (updates.demographics.section.trim() || 'Legacy').slice(0, 60),
     consented: true,
-    consentTimestamp: updates.demographics.consentTimestamp.slice(0, 40),
+    consentTimestamp: safeConsentTimestamp,
   };
 
   const payload: Record<string, unknown> = {
@@ -605,7 +702,7 @@ export async function updateArchiveRecord(
     answers: updates.answers,
     archiveStatus: updates.archiveStatus,
     adminNotes: updates.adminNotes.trim().slice(0, 1000),
-    editedBy: editorEmail.slice(0, 160),
+    editedBy: editorEmail.trim().slice(0, 160),
     updatedAt: serverTimestamp(),
   };
 
@@ -616,12 +713,23 @@ export async function updateArchiveRecord(
     payload.surveyResponses = updates.surveyResponses;
   }
 
+  let shouldUpdateAccount = false;
+  if (updates.accountKey) {
+    try {
+      const accountSnap = await getDoc(doc(db, ACCOUNTS_COLLECTION, updates.accountKey));
+      shouldUpdateAccount = accountSnap.exists();
+    } catch {
+      shouldUpdateAccount = false;
+    }
+  }
+
   const batch = writeBatch(db);
   batch.update(doc(db, COLLECTION_NAME, id), payload);
-  if (updates.accountKey) {
+  if (shouldUpdateAccount && updates.accountKey) {
     batch.update(doc(db, ACCOUNTS_COLLECTION, updates.accountKey), {
       demographics: normalizedDemographics,
       character: updates.character,
+      archiveStatus: updates.archiveStatus,
       updatedAt: serverTimestamp(),
     });
   }

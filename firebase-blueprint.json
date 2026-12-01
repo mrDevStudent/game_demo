@@ -94,6 +94,11 @@
           "type": "boolean",
           "description": "Whether Post-Simulation has been completed for this account."
         },
+        "archiveStatus": {
+          "type": "string",
+          "enum": ["active", "archived"],
+          "description": "Archive state synced from Admin Dashboard ('active' or 'archived'); archived accounts are excluded from Post-Simulation participant search."
+        },
         "createdAt": {
           "type": "string",
           "format": "date-time",

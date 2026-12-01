@@ -69,6 +69,7 @@ interface CampusCanvasProps {
   demographicsSnapshot: DemographicsData | null;
   sessionResetKey: number;
   followCamera: boolean;
+  inputPaused?: boolean;
   joystickRef: React.MutableRefObject<JoystickInput>;
   submitAnswerRef: React.MutableRefObject<
     ((option: OptionLetter, responseTimeMsOverride?: number) => void) | null
@@ -334,6 +335,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
   demographicsSnapshot,
   sessionResetKey,
   followCamera,
+  inputPaused = false,
   joystickRef,
   submitAnswerRef,
   leaveRoomRef,
@@ -359,6 +361,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
   const avatarRef = useRef<AvatarGender>(selectedAvatar);
   const demoRef = useRef(demographicsSnapshot);
   const followCameraRef = useRef<boolean>(followCamera);
+  const inputPausedRef = useRef<boolean>(inputPaused);
   const callbacksRef = useRef({
     onModelsLoaded,
     onModelsError,
@@ -378,6 +381,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
   avatarRef.current = selectedAvatar;
   demoRef.current = demographicsSnapshot;
   followCameraRef.current = followCamera;
+  inputPausedRef.current = inputPaused;
   callbacksRef.current = {
     onModelsLoaded,
     onModelsError,
@@ -725,6 +729,26 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
     let dragPointerId: number | null = null;
     let lastDrag: [number, number] | null = null;
 
+    const clearMovementInputs = () => {
+      Object.keys(keys).forEach((k) => {
+        keys[k] = false;
+      });
+      joystickRef.current.active = false;
+      joystickRef.current.x = 0;
+      joystickRef.current.y = 0;
+      wasTurningInput = false;
+    };
+
+    const resetPlayerRigToIdle = () => {
+      ([playerRigs.female, playerRigs.male] as Array<CharacterRig | undefined>).forEach((rig) => {
+        if (!rig) return;
+        rig.walkWeight = 0;
+        rig.walkAction.setEffectiveWeight(0);
+        rig.idleAction.setEffectiveWeight(1);
+        rig.walkAction.timeScale = 0;
+      });
+    };
+
     let roomNpcs: NpcActor[] = [];
     let currentDeskNpcIdx = -1;
     let questionShownAtPerf = 0;
@@ -886,6 +910,8 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
     const exitToOutdoor = (roomId: RoomId, toastMsg?: string) => {
       const entrance = world.entrances.find((e) => e.roomId === roomId);
       clearRoomNpcs();
+      clearMovementInputs();
+      resetPlayerRigToIdle();
       campusMode = 'outdoor';
       activeRoomId = null;
       reenterCooldownUntil = performance.now() + 1400;
@@ -1161,8 +1187,6 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
           samples: telemetry.samples,
         };
 
-        const completedRoomId = activeRoomId;
-        const completedRoomAnswers = [...answeredByRoom[completedRoomId]];
         window.setTimeout(() => {
           if (!disposed) {
             clearRoomNpcs();
@@ -1179,7 +1203,6 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
             moveBasisYaw = 0;
             snapNextCamera = true;
             callbacksRef.current.onModeChange('outdoor', null);
-            callbacksRef.current.onAreaComplete?.('post', completedRoomId, completedRoomAnswers, 4, true);
             callbacksRef.current.onQuestComplete(result);
           }
         }, 620);
@@ -1199,13 +1222,15 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
               completedRoomId,
               `${completedRoomName} complete (5/5)! Choose another area.`
             );
-            callbacksRef.current.onAreaComplete?.(
-              stage,
-              completedRoomId,
-              completedRoomAnswers,
-              completedAreasCount,
-              false
-            );
+            if (stage === 'pre') {
+              callbacksRef.current.onAreaComplete?.(
+                stage,
+                completedRoomId,
+                completedRoomAnswers,
+                completedAreasCount,
+                false
+              );
+            }
           }
         }, 1250);
       }
@@ -1213,6 +1238,8 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
 
     const beginSimulationStage = (stage: SimulationStage, nowPerf: number) => {
       clearRoomNpcs();
+      clearMovementInputs();
+      resetPlayerRigToIdle();
       player.x = 0;
       player.z = 0;
       player.heading = 0;
@@ -1289,6 +1316,8 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
 
     const resetSession = () => {
       clearRoomNpcs();
+      clearMovementInputs();
+      resetPlayerRigToIdle();
       player.x = 0;
       player.z = 0;
       player.heading = 0;
@@ -1336,6 +1365,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
     emitRoomProgress();
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (inputPausedRef.current) return;
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
         return;
@@ -1346,9 +1376,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
       keys[e.code] = false;
     };
     const onBlur = () => {
-      Object.keys(keys).forEach((k) => {
-        keys[k] = false;
-      });
+      clearMovementInputs();
       dragPointerId = null;
       lastDrag = null;
     };
@@ -1596,7 +1624,9 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
             let ax = 0;
             let ay = 0;
             let mag = 0;
-            if (isSimPlaying && !telemetry.completed && !enteringRoom) {
+            if (inputPausedRef.current) {
+              clearMovementInputs();
+            } else if (isSimPlaying && !telemetry.completed && !enteringRoom) {
               ax = (keys.KeyD || keys.ArrowRight ? 1 : 0) - (keys.KeyA || keys.ArrowLeft ? 1 : 0);
               ay = (keys.KeyW || keys.ArrowUp ? 1 : 0) - (keys.KeyS || keys.ArrowDown ? 1 : 0);
               if (joystickRef.current.active) {
@@ -1706,9 +1736,12 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
               if (
                 isSimPlaying &&
                 !enteringRoom &&
+                !inputPausedRef.current &&
                 roomNpcs.length > 0 &&
                 Math.hypot(player.x - chair.x, player.z - chair.z) < 1.25
               ) {
+                clearMovementInputs();
+                resetPlayerRigToIdle();
                 campusMode = 'seated_first_person';
                 fpYaw = 0;
                 fpPitch = 0;
@@ -1716,7 +1749,12 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
                 callbacksRef.current.onModeChange('seated_first_person', activeRoomId);
                 callNextPatientToDesk();
               }
-            } else if (campusMode === 'outdoor' && isSimPlaying && nowPerf > reenterCooldownUntil) {
+            } else if (
+              campusMode === 'outdoor' &&
+              isSimPlaying &&
+              !inputPausedRef.current &&
+              nowPerf > reenterCooldownUntil
+            ) {
               for (const entrance of world.entrances) {
                 if (Math.hypot(player.x - entrance.x, player.z - entrance.z) < 1.5) {
                   void enterRoom(entrance.roomId);
