@@ -88,6 +88,13 @@ interface CampusCanvasProps {
   onToast: (message: string) => void;
   onPickupSfx: () => void;
   onProgressSnapshot?: (snapshot: CanvasProgressSnapshot) => void;
+  onAreaComplete?: (
+    stage: SimulationStage,
+    roomId: RoomId,
+    roomAnswers: QuestionnaireAnswer[],
+    completedAreasCount: number,
+    isFinalArea: boolean
+  ) => void;
   onPreSimComplete: (answers: PreSimulationAnswer[], durationMs: number) => void;
   onQuestComplete: (result: QuestResult) => void;
 }
@@ -341,6 +348,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
   onToast,
   onPickupSfx,
   onProgressSnapshot,
+  onAreaComplete,
   onPreSimComplete,
   onQuestComplete,
 }) => {
@@ -361,6 +369,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
     onToast,
     onPickupSfx,
     onProgressSnapshot,
+    onAreaComplete,
     onPreSimComplete,
     onQuestComplete,
   });
@@ -379,6 +388,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
     onToast,
     onPickupSfx,
     onProgressSnapshot,
+    onAreaComplete,
     onPreSimComplete,
     onQuestComplete,
   };
@@ -1082,6 +1092,8 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
             })
             .sort((a, b) => a.itemNumber - b.itemNumber);
 
+          const completedRoomId = activeRoomId;
+          const completedRoomAnswers = [...answeredByRoom[completedRoomId]];
           window.setTimeout(() => {
             if (!disposed) {
               clearRoomNpcs();
@@ -1098,6 +1110,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
               moveBasisYaw = 0;
               snapNextCamera = true;
               callbacksRef.current.onModeChange('outdoor', null);
+              callbacksRef.current.onAreaComplete?.('pre', completedRoomId, completedRoomAnswers, 4, true);
               callbacksRef.current.onPreSimComplete(preAnswers, preDurationMs);
             }
           }, 620);
@@ -1148,6 +1161,8 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
           samples: telemetry.samples,
         };
 
+        const completedRoomId = activeRoomId;
+        const completedRoomAnswers = [...answeredByRoom[completedRoomId]];
         window.setTimeout(() => {
           if (!disposed) {
             clearRoomNpcs();
@@ -1164,6 +1179,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
             moveBasisYaw = 0;
             snapNextCamera = true;
             callbacksRef.current.onModeChange('outdoor', null);
+            callbacksRef.current.onAreaComplete?.('post', completedRoomId, completedRoomAnswers, 4, true);
             callbacksRef.current.onQuestComplete(result);
           }
         }, 620);
@@ -1173,11 +1189,22 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
       if (roomDone >= room.questions.length) {
         const completedRoomId = activeRoomId;
         const completedRoomName = room.name;
+        const completedRoomAnswers = [...answeredByRoom[completedRoomId]];
+        const completedAreasCount = (Object.keys(answeredByRoom) as RoomId[]).filter(
+          (rid) => answeredByRoom[rid].length >= 5
+        ).length;
         window.setTimeout(() => {
           if (!disposed && activeRoomId === completedRoomId) {
             exitToOutdoor(
               completedRoomId,
               `${completedRoomName} complete (5/5)! Choose another area.`
+            );
+            callbacksRef.current.onAreaComplete?.(
+              stage,
+              completedRoomId,
+              completedRoomAnswers,
+              completedAreasCount,
+              false
             );
           }
         }, 1250);

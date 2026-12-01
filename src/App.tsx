@@ -21,9 +21,11 @@ import { GameplayHud } from './components/GameplayHud';
 import { QuestionnaireOverlay } from './components/QuestionnaireOverlay';
 import { Part4SurveyOverlay } from './components/Part4SurveyOverlay';
 import { CompletionSummary } from './components/CompletionSummary';
+import { AreaFeedbackModal } from './components/AreaFeedbackCard';
 import { AdminDashboard } from './components/AdminDashboard';
 import { SessionRecoveryOverlay } from './components/SessionRecoveryOverlay';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { AreaScoreResult, calculateSingleAreaFeedback } from './data/areaFeedback';
 import {
   computeParticipantAccountKey,
   listParticipantAccounts,
@@ -67,6 +69,7 @@ import {
   PatientQuestion,
   PreSimulationAnswer,
   PreSimulationResult,
+  QuestionnaireAnswer,
   QuestResult,
   RoomId,
   RoomProgress,
@@ -110,6 +113,11 @@ export default function App() {
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const [pendingPostResult, setPendingPostResult] = useState<QuestResult | null>(null);
   const [result, setResult] = useState<QuestResult | null>(null);
+  const [completedAreaFeedback, setCompletedAreaFeedback] = useState<{
+    result: AreaScoreResult;
+    completedAreasCount: number;
+    isFinalArea: boolean;
+  } | null>(null);
   const [archiveState, setArchiveState] = useState<'saving' | 'saved' | 'offline_queued' | 'error'>(
     'saving'
   );
@@ -499,6 +507,7 @@ export default function App() {
     part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
     setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
     wasOfflineDuringSessionRef.current = false;
+    setCompletedAreaFeedback(null);
     setActiveAccount(null);
     setPreResult(null);
     setDemographics(data);
@@ -514,6 +523,7 @@ export default function App() {
     part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
     setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
     wasOfflineDuringSessionRef.current = false;
+    setCompletedAreaFeedback(null);
     setActiveAccount(account);
     setPreAnswers([]);
     setPreDurationMs(account.preDurationMs);
@@ -780,6 +790,7 @@ export default function App() {
     part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
     setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
     wasOfflineDuringSessionRef.current = false;
+    setCompletedAreaFeedback(null);
     setRecoveryPrompt(null);
     setPendingPostResult(null);
     setResult(null);
@@ -797,6 +808,24 @@ export default function App() {
     setSessionResetKey((k) => k + 1);
     setPhase('landing');
   }, []);
+
+  const handleAreaComplete = useCallback(
+    (
+      stage: SimulationStage,
+      roomId: RoomId,
+      roomAnswers: QuestionnaireAnswer[],
+      completedAreasCount: number,
+      isFinalArea: boolean
+    ) => {
+      const areaResult = calculateSingleAreaFeedback(stage, roomId, roomAnswers);
+      setCompletedAreaFeedback({
+        result: areaResult,
+        completedAreasCount,
+        isFinalArea,
+      });
+    },
+    []
+  );
 
   const handleProgressSnapshot = useCallback(
     (snap: CanvasProgressSnapshot) => {
@@ -1017,6 +1046,7 @@ export default function App() {
           onToast={showToast}
           onPickupSfx={handlePickupSfx}
           onProgressSnapshot={handleProgressSnapshot}
+          onAreaComplete={handleAreaComplete}
           onPreSimComplete={handlePreSimComplete}
           onQuestComplete={handleQuestComplete}
         />
@@ -1228,7 +1258,7 @@ export default function App() {
         )}
 
         {/* Phase 2b: Pre-Simulation Complete (Saves Account & Score before returning later for Post-Sim) */}
-        {phase === 'pre_complete' && preResult && (
+        {phase === 'pre_complete' && preResult && !completedAreaFeedback && (
           <PreCompletionSummary
             preResult={preResult}
             archiveState={archiveState}
@@ -1284,7 +1314,7 @@ export default function App() {
         )}
 
         {/* Phase 4: Part IV Survey Questionnaire (20 Likert Items across CE, RO, AC, AE) */}
-        {phase === 'part4_survey' && pendingPostResult && (
+        {phase === 'part4_survey' && pendingPostResult && !completedAreaFeedback && (
           <Part4SurveyOverlay
             participantName={pendingPostResult.demographics.name || 'Participant'}
             participantCode={pendingPostResult.participant}
@@ -1306,6 +1336,19 @@ export default function App() {
               if (result && activeAccount) void persistPostResult(result, activeAccount);
             }}
             onRestart={resetToLanding}
+          />
+        )}
+
+        {/* Immediate Per-Area Score & Automated System Feedback Modal */}
+        {completedAreaFeedback && !adminOpen && !recoveryPrompt && (
+          <AreaFeedbackModal
+            result={completedAreaFeedback.result}
+            completedAreasCount={completedAreaFeedback.completedAreasCount}
+            isFinalArea={completedAreaFeedback.isFinalArea}
+            onContinue={() => {
+              soundEngine.playSfx('click');
+              setCompletedAreaFeedback(null);
+            }}
           />
         )}
 

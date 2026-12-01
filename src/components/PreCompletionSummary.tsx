@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import {
   CheckCircle2,
   CloudUpload,
@@ -7,7 +7,9 @@ import {
   UserCheck,
   WifiOff,
 } from 'lucide-react';
-import { formatGenderDisplay, PreSimulationResult } from '../types';
+import { calculateAreaFeedbackResults } from '../data/areaFeedback';
+import { AreaFeedbackCard } from './AreaFeedbackCard';
+import { formatGenderDisplay, PreSimulationResult, RoomId } from '../types';
 
 interface PreCompletionSummaryProps {
   preResult: PreSimulationResult;
@@ -31,9 +33,16 @@ export const PreCompletionSummary: React.FC<PreCompletionSummaryProps> = ({
   onRetryArchive,
   onDoneForLater,
 }) => {
+  const [selectedArea, setSelectedArea] = useState<RoomId | 'all'>('classroom');
+  const areaFeedbackList = calculateAreaFeedbackResults('pre', preResult.preAnswers);
+  const visibleFeedback =
+    selectedArea === 'all'
+      ? areaFeedbackList
+      : areaFeedbackList.filter((item) => item.roomId === selectedArea);
+
   return (
     <div className="fixed inset-0 z-20 flex items-center justify-center px-3 pb-3 pt-16 sm:p-5 pointer-events-none">
-      <div className="pointer-events-auto studio-sheet studio-scroll animate-deck-reveal w-full max-w-xl max-h-[calc(100dvh-4.75rem)] sm:max-h-[calc(100dvh-2.5rem)] overflow-y-auto rounded-[24px] p-5 sm:p-6 lg:p-7 text-slate-900 dark:text-slate-100">
+      <div className="pointer-events-auto studio-sheet studio-scroll animate-deck-reveal w-full max-w-2xl max-h-[calc(100dvh-4.75rem)] sm:max-h-[calc(100dvh-2.5rem)] overflow-y-auto rounded-[24px] p-5 sm:p-6 lg:p-7 text-slate-900 dark:text-slate-100">
         <div className="text-center mb-5">
           <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-300 mb-1">
             Stage 1 of 2 · Pre-Simulation (20 Items) Completed
@@ -150,6 +159,48 @@ export const PreCompletionSummary: React.FC<PreCompletionSummaryProps> = ({
             </strong>{' '}
             · Avatar: <span className="capitalize">{preResult.character}</span>
           </span>
+        </div>
+
+        {/* Per-Area Score & Automated System Feedback */}
+        <div className="mb-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+              Pre-Test System Feedback by Area
+            </p>
+            <div className="inline-flex flex-wrap gap-1 rounded-xl bg-[#F2F4F8] dark:bg-[#162856] p-1 text-[11px] font-semibold">
+              {areaFeedbackList.map((item) => (
+                <button
+                  key={item.roomId}
+                  type="button"
+                  onClick={() => setSelectedArea(item.roomId)}
+                  className={`rounded-lg px-2 py-1 transition-colors whitespace-nowrap ${
+                    selectedArea === item.roomId
+                      ? 'bg-[#6D28D9] text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
+                  }`}
+                >
+                  {item.areaLabel} ({item.percent}%)
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => setSelectedArea('all')}
+                className={`rounded-lg px-2 py-1 transition-colors whitespace-nowrap ${
+                  selectedArea === 'all'
+                    ? 'bg-[#111318] dark:bg-[#6D28D9] text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
+                }`}
+              >
+                All 4
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            {visibleFeedback.map((item) => (
+              <AreaFeedbackCard key={item.roomId} result={item} compact />
+            ))}
+          </div>
         </div>
 
         <div className="mb-5">

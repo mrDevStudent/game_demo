@@ -29,6 +29,8 @@ import {
   CAMPUS_ROOMS,
   PRE_SIMULATION_QUESTIONS,
 } from '../data/questionnaires';
+import { calculateAreaFeedbackResults } from '../data/areaFeedback';
+import { AreaFeedbackCard } from './AreaFeedbackCard';
 import {
   checkIsAdminUser,
   setActiveSimulationStage,
@@ -1168,6 +1170,50 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </button>
                       </div>
                     </form>
+                  )}
+
+                  {/* Per-Area Score & Automated System Feedback Breakdown */}
+                  {(selectedRecord.preAnswers.length > 0 || selectedRecord.answers.length > 0) && (
+                    <div className="rounded-2xl bg-white dark:bg-[#0D1B3E] border border-slate-200 dark:border-[#2A4078] p-4 shadow-sm space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-xs font-bold uppercase tracking-wide text-slate-600 dark:text-slate-300">
+                          Per-Area Scores &amp; System Feedback
+                        </h3>
+                        <span className="text-[11px] text-slate-500 dark:text-slate-400">
+                          Areas 1–4 Automated Assessment Rubric
+                        </span>
+                      </div>
+                      <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
+                        {(selectedRecord.answers.length > 0
+                          ? calculateAreaFeedbackResults('post', selectedRecord.answers)
+                          : calculateAreaFeedbackResults('pre', selectedRecord.preAnswers)
+                        ).map((areaItem) => {
+                          const preEquivalent =
+                            selectedRecord.answers.length > 0 && selectedRecord.preAnswers.length > 0
+                              ? calculateAreaFeedbackResults('pre', selectedRecord.preAnswers).find(
+                                  (p) => p.roomId === areaItem.roomId
+                                )
+                              : null;
+                          return (
+                            <div key={`${areaItem.stage}_${areaItem.roomId}`} className="space-y-1.5">
+                              {preEquivalent && (
+                                <div className="flex items-center justify-between text-[11px] px-1 text-slate-500 dark:text-slate-300">
+                                  <span className="font-semibold text-[#6D28D9] dark:text-violet-300">
+                                    Pre-Test {areaItem.areaLabel}: {preEquivalent.percent}% ({preEquivalent.score}/5 ·{' '}
+                                    {preEquivalent.ratingLabel})
+                                  </span>
+                                  <span className="font-mono-tabular font-semibold text-emerald-700 dark:text-emerald-300">
+                                    Δ {areaItem.percent - preEquivalent.percent >= 0 ? '+' : ''}
+                                    {areaItem.percent - preEquivalent.percent}%
+                                  </span>
+                                </div>
+                              )}
+                              <AreaFeedbackCard result={areaItem} compact />
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
                   )}
 
                   {/* SVG Report Preview */}
