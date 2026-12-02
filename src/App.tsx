@@ -41,6 +41,7 @@ import {
   enqueuePendingSync,
   hasResumableProgress,
   loadCachedAccounts,
+  loadCachedLockedSections,
   loadCachedStageMode,
   loadPendingSyncQueue,
   loadRecoverySnapshot,
@@ -48,6 +49,7 @@ import {
   removeCachedAccount,
   removePendingSyncItem,
   replaceCachedAccounts,
+  saveCachedLockedSections,
   saveCachedStageMode,
   saveRecoverySnapshot,
   SessionRecoverySnapshot,
@@ -87,6 +89,9 @@ export default function App() {
   const [phase, setPhase] = useState<SimPhase>('landing');
   const [activeStageMode, setActiveStageMode] = useState<SimulationStage>(
     () => loadCachedStageMode() ?? 'pre'
+  );
+  const [lockedSections, setLockedSections] = useState<string[]>(
+    () => loadCachedLockedSections()
   );
   const [stageModeMeta, setStageModeMeta] = useState<SimulationModeMeta | undefined>(undefined);
   const [stageConfigReady, setStageConfigReady] = useState(false);
@@ -273,6 +278,9 @@ export default function App() {
       (stage, meta) => {
         setActiveStageMode(stage);
         saveCachedStageMode(stage);
+        const nextLocked = meta?.lockedSections ?? [];
+        setLockedSections(nextLocked);
+        saveCachedLockedSections(nextLocked);
         setStageModeMeta(meta);
       },
       () => {
@@ -1264,6 +1272,7 @@ export default function App() {
           <DemographicsLanding
             activeStage={activeStageMode}
             stageConfigReady={stageConfigReady}
+            lockedSections={lockedSections}
             modelsLoaded={modelsLoaded}
             modelsError={modelsError}
             selectedAvatar={selectedAvatar}
@@ -1404,6 +1413,7 @@ export default function App() {
         <AdminDashboard
           open={adminOpen}
           activeStage={activeStageMode}
+          lockedSections={lockedSections}
           stageModeMeta={stageModeMeta}
           onClose={() => setAdminOpen(false)}
         />

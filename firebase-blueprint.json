@@ -21,7 +21,7 @@
     },
     "AppConfig": {
       "title": "AppConfig",
-      "description": "Admin-controlled active simulation stage configuration (Pre-Simulation vs Post-Simulation).",
+      "description": "Admin-controlled active simulation stage configuration (Pre-Simulation vs Post-Simulation) and locked finished course sections.",
       "type": "object",
       "properties": {
         "activeStage": {
@@ -29,11 +29,15 @@
           "enum": ["pre", "post"],
           "description": "Currently active stage displayed on the participant landing page."
         },
+        "lockedSections": {
+          "type": "array",
+          "description": "List of finished Course & Section codes locked from new selection in Demographics."
+        },
         "updatedBy": {
           "type": "string",
           "format": "email",
           "maxLength": 160,
-          "description": "Email of the admin who last changed the active simulation stage."
+          "description": "Email of the admin who last changed the active simulation stage or section locks."
         },
         "updatedAt": {
           "type": "string",

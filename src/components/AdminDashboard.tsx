@@ -16,6 +16,7 @@ import {
   Save,
   Search,
   ShieldCheck,
+  Unlock,
   X,
 } from 'lucide-react';
 import {
@@ -35,6 +36,7 @@ import { AreaFeedbackCard } from './AreaFeedbackCard';
 import {
   checkIsAdminUser,
   setActiveSimulationStage,
+  setLockedSectionsConfig,
   signInAdminWithGoogle,
   signOutAdmin,
   SimulationModeMeta,
@@ -72,6 +74,7 @@ import {
 interface AdminDashboardProps {
   open: boolean;
   activeStage: SimulationStage;
+  lockedSections: string[];
   stageModeMeta?: SimulationModeMeta;
   onClose: () => void;
 }
@@ -86,6 +89,7 @@ function formatDuration(ms: number): string {
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   open,
   activeStage,
+  lockedSections,
   stageModeMeta,
   onClose,
 }) => {
@@ -113,6 +117,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const [switchingStage, setSwitchingStage] = useState(false);
   const [stageError, setStageError] = useState<string | null>(null);
+  const [savingSectionLocks, setSavingSectionLocks] = useState(false);
+  const [sectionLocksOpen, setSectionLocksOpen] = useState(true);
 
   // Editable form state
   const [draftName, setDraftName] = useState('');
@@ -255,6 +261,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     [cohortSvg]
   );
 
+  const lockedSectionSet = useMemo(() => new Set(lockedSections), [lockedSections]);
+
+  const activeCountBySection = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const r of activeRecords) {
+      const sec = r.demographics.section;
+      if (sec) counts.set(sec, (counts.get(sec) ?? 0) + 1);
+    }
+    return counts;
+  }, [activeRecords]);
+
   if (!open) return null;
 
   const activeCount = activeRecords.length;
@@ -304,7 +321,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setSwitchingStage(true);
     setStageError(null);
     try {
-      await setActiveSimulationStage(nextStage, authUser.email);
+      await setActiveSimulationStage(nextStage, authUser.email, lockedSections);
       setSaveFeedback(
         nextStage === 'pre'
           ? 'Switched landing page to Pre-Simulation mode.'
@@ -315,6 +332,44 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       setStageError(err instanceof Error ? err.message : 'Failed to switch simulation mode.');
     } finally {
       setSwitchingStage(false);
+    }
+  };
+
+  const handleToggleSectionLock = async (sectionName: string) => {
+    if (!authUser?.email || savingSectionLocks) return;
+    const isCurrentlyLocked = lockedSectionSet.has(sectionName);
+    const nextLocked = isCurrentlyLocked
+      ? lockedSections.filter((s) => s !== sectionName)
+      : [...lockedSections, sectionName];
+    setSavingSectionLocks(true);
+    setStageError(null);
+    try {
+      await setLockedSectionsConfig(nextLocked, activeStage, authUser.email);
+      setSaveFeedback(
+        isCurrentlyLocked
+          ? `Unlocked ${sectionName} in Demographics.`
+          : `Locked ${sectionName} (marked finished) in Demographics.`
+      );
+      window.setTimeout(() => setSaveFeedback(null), 2400);
+    } catch (err) {
+      setStageError(err instanceof Error ? err.message : 'Failed to update section locks.');
+    } finally {
+      setSavingSectionLocks(false);
+    }
+  };
+
+  const handleUnlockAllSections = async () => {
+    if (!authUser?.email || savingSectionLocks || lockedSections.length === 0) return;
+    setSavingSectionLocks(true);
+    setStageError(null);
+    try {
+      await setLockedSectionsConfig([], activeStage, authUser.email);
+      setSaveFeedback('Unlocked all Course & Sections in Demographics.');
+      window.setTimeout(() => setSaveFeedback(null), 2400);
+    } catch (err) {
+      setStageError(err instanceof Error ? err.message : 'Failed to unlock all sections.');
+    } finally {
+      setSavingSectionLocks(false);
     }
   };
 
@@ -673,6 +728,89 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </button>
                 </div>
               </div>
+            </div>
+
+            {/* Admin-Only Finished Section Locks (Demographics Course & Section) */}
+            <div className="border-b border-slate-200 dark:border-[#2A4078] bg-[#F8FAFC] dark:bg-[#0B1736] px-4 sm:px-5 py-2.5 shrink-0">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 min-w-0">
+                  <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-900 dark:text-white">
+                    <Lock className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                    <span>Section Locks (Demographics)</span>
+                  </span>
+                  <span className="text-[11px] font-medium text-slate-500 dark:text-slate-300">
+                    {lockedSections.length === 0
+                      ? 'All 12 sections open · Click a finished section to lock it'
+                      : `${lockedSections.length} of ${COURSE_SECTIONS.length} locked (disabled in Course & Section)`}
+                  </span>
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  {lockedSections.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={savingSectionLocks}
+                      onClick={() => void handleUnlockAllSections()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1E346E] disabled:opacity-60 transition-colors"
+                    >
+                      <Unlock className="w-3 h-3" />
+                      <span>Unlock All</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setSectionLocksOpen((prev) => !prev)}
+                    className="rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1E346E] transition-colors"
+                  >
+                    {sectionLocksOpen ? 'Hide' : 'Manage'}
+                  </button>
+                </div>
+              </div>
+
+              {sectionLocksOpen && (
+                <div className="mt-2 flex flex-wrap gap-1.5">
+                  {COURSE_SECTIONS.map((sec) => {
+                    const isLocked = lockedSectionSet.has(sec);
+                    const count = activeCountBySection.get(sec) ?? 0;
+                    return (
+                      <button
+                        key={sec}
+                        type="button"
+                        disabled={savingSectionLocks}
+                        onClick={() => void handleToggleSectionLock(sec)}
+                        title={
+                          isLocked
+                            ? `Unlock ${sec} so participants can select it in Demographics`
+                            : `Lock ${sec} as finished in Demographics`
+                        }
+                        className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-[11px] font-semibold transition-colors disabled:opacity-60 whitespace-nowrap ${
+                          isLocked
+                            ? 'bg-amber-100 dark:bg-amber-950/60 border-amber-300 dark:border-amber-500/50 text-amber-900 dark:text-amber-200 hover:bg-amber-200/70 dark:hover:bg-amber-900/60'
+                            : 'bg-white dark:bg-[#162856] border-slate-200 dark:border-[#2A4078] text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-[#1E346E]'
+                        }`}
+                      >
+                        {isLocked ? (
+                          <Lock className="w-3 h-3 text-amber-700 dark:text-amber-300 shrink-0" />
+                        ) : (
+                          <Unlock className="w-3 h-3 text-slate-400 dark:text-slate-400 shrink-0" />
+                        )}
+                        <span className="font-mono-tabular">{sec}</span>
+                        {count > 0 && (
+                          <span
+                            className={`text-[10px] font-mono-tabular ${
+                              isLocked
+                                ? 'text-amber-800/80 dark:text-amber-300/80'
+                                : 'text-slate-400 dark:text-slate-400'
+                            }`}
+                          >
+                            ({count})
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </div>
 
             <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[340px_1fr] overflow-y-auto lg:overflow-hidden">

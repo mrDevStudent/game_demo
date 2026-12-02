@@ -17,6 +17,7 @@ const RECOVERY_KEY = 'campus_quest_session_recovery_v1';
 const SYNC_QUEUE_KEY = 'campus_quest_pending_sync_v1';
 const ACCOUNTS_CACHE_KEY = 'campus_quest_accounts_cache_v1';
 const STAGE_MODE_CACHE_KEY = 'campus_quest_stage_mode_v1';
+const LOCKED_SECTIONS_CACHE_KEY = 'campus_quest_locked_sections_v1';
 
 export interface CanvasProgressSnapshot {
   stage: SimulationStage;
@@ -310,5 +311,28 @@ export function loadCachedStageMode(): SimulationStage | null {
     return val === 'post' ? 'post' : val === 'pre' ? 'pre' : null;
   } catch {
     return null;
+  }
+}
+
+export function saveCachedLockedSections(sections: string[]): void {
+  if (!isStorageAvailable()) return;
+  try {
+    window.localStorage.setItem(LOCKED_SECTIONS_CACHE_KEY, JSON.stringify(sections));
+  } catch {
+    // Ignore
+  }
+}
+
+export function loadCachedLockedSections(): string[] {
+  if (!isStorageAvailable()) return [];
+  try {
+    const raw = window.localStorage.getItem(LOCKED_SECTIONS_CACHE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed)
+      ? parsed.filter((s): s is string => typeof s === 'string' && s.trim().length > 0)
+      : [];
+  } catch {
+    return [];
   }
 }

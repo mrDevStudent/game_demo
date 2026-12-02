@@ -64,6 +64,7 @@ const SIMULATION_MODE_DOC_ID = 'simulationMode';
 export interface SimulationModeMeta {
   updatedBy?: string;
   updatedAtMs?: number;
+  lockedSections?: string[];
 }
 
 export enum OperationType {
@@ -156,6 +157,21 @@ export async function checkIsAdminUser(user: User | null): Promise<boolean> {
   }
 }
 
+function normalizeLockedSections(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string') continue;
+    const clean = item.trim().slice(0, 60);
+    if (!clean || seen.has(clean)) continue;
+    seen.add(clean);
+    out.push(clean);
+    if (out.length >= 50) break;
+  }
+  return out;
+}
+
 export function subscribeSimulationMode(
   onUpdate: (stage: SimulationStage, meta?: SimulationModeMeta) => void,
   onReady?: () => void
@@ -165,32 +181,43 @@ export function subscribeSimulationMode(
     ref,
     (snap) => {
       if (!snap.exists()) {
-        onUpdate('pre');
+        onUpdate('pre', { lockedSections: [] });
       } else {
         const data = snap.data();
         const stage: SimulationStage = data.activeStage === 'post' ? 'post' : 'pre';
+        const lockedSections = normalizeLockedSections(data.lockedSections);
         try {
           window.localStorage.setItem('campus_quest_stage_mode_v1', stage);
+          window.localStorage.setItem(
+            'campus_quest_locked_sections_v1',
+            JSON.stringify(lockedSections)
+          );
         } catch {
           // Ignore storage error
         }
         onUpdate(stage, {
           updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : undefined,
           updatedAtMs: data.updatedAt ? toMillis(data.updatedAt) : undefined,
+          lockedSections,
         });
       }
       onReady?.();
     },
     () => {
       let cached: SimulationStage = 'pre';
+      let cachedLocked: string[] = [];
       try {
         if (window.localStorage.getItem('campus_quest_stage_mode_v1') === 'post') {
           cached = 'post';
         }
+        const rawLocked = window.localStorage.getItem('campus_quest_locked_sections_v1');
+        if (rawLocked) {
+          cachedLocked = normalizeLockedSections(JSON.parse(rawLocked));
+        }
       } catch {
         // Ignore storage error
       }
-      onUpdate(cached);
+      onUpdate(cached, { lockedSections: cachedLocked });
       onReady?.();
     }
   );
@@ -198,14 +225,44 @@ export function subscribeSimulationMode(
 
 export async function setActiveSimulationStage(
   stage: SimulationStage,
-  adminEmail: string
+  adminEmail: string,
+  lockedSections?: string[]
 ): Promise<void> {
   const cleanStage: SimulationStage = stage === 'post' ? 'post' : 'pre';
   const cleanEmail = adminEmail.trim().slice(0, 160);
   const path = `${APP_CONFIG_COLLECTION}/${SIMULATION_MODE_DOC_ID}`;
   try {
+    let nextLocked = lockedSections !== undefined ? normalizeLockedSections(lockedSections) : undefined;
+    if (nextLocked === undefined) {
+      const existingSnap = await getDoc(doc(db, APP_CONFIG_COLLECTION, SIMULATION_MODE_DOC_ID));
+      nextLocked = existingSnap.exists()
+        ? normalizeLockedSections(existingSnap.data().lockedSections)
+        : [];
+    }
     await setDoc(doc(db, APP_CONFIG_COLLECTION, SIMULATION_MODE_DOC_ID), {
       activeStage: cleanStage,
+      lockedSections: nextLocked,
+      updatedBy: cleanEmail,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
+  }
+}
+
+export async function setLockedSectionsConfig(
+  lockedSections: string[],
+  activeStage: SimulationStage,
+  adminEmail: string
+): Promise<void> {
+  const cleanStage: SimulationStage = activeStage === 'post' ? 'post' : 'pre';
+  const cleanSections = normalizeLockedSections(lockedSections);
+  const cleanEmail = adminEmail.trim().slice(0, 160);
+  const path = `${APP_CONFIG_COLLECTION}/${SIMULATION_MODE_DOC_ID}`;
+  try {
+    await setDoc(doc(db, APP_CONFIG_COLLECTION, SIMULATION_MODE_DOC_ID), {
+      activeStage: cleanStage,
+      lockedSections: cleanSections,
       updatedBy: cleanEmail,
       updatedAt: serverTimestamp(),
     });

@@ -50,8 +50,13 @@ service cloud.firestore {
 
     function isValidAppConfig(data) {
       return data.keys().hasAll(['activeStage', 'updatedBy', 'updatedAt'])
-        && data.keys().hasOnly(['activeStage', 'updatedBy', 'updatedAt'])
+        && data.keys().hasOnly(['activeStage', 'lockedSections', 'updatedBy', 'updatedAt'])
         && (data.activeStage == 'pre' || data.activeStage == 'post')
+        && (!('lockedSections' in data) || (
+          data.lockedSections is list
+          && data.lockedSections.size() <= 50
+          && (data.lockedSections.size() == 0 || (data.lockedSections[0] is string && data.lockedSections[0].size() >= 1 && data.lockedSections[0].size() <= 60))
+        ))
         && data.updatedBy is string && data.updatedBy.size() >= 3 && data.updatedBy.size() <= 160
         && data.updatedAt is timestamp;
     }

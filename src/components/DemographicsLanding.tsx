@@ -25,6 +25,7 @@ import {
 interface DemographicsLandingProps {
   activeStage: SimulationStage;
   stageConfigReady: boolean;
+  lockedSections?: string[];
   modelsLoaded: boolean;
   modelsError: string | null;
   selectedAvatar: AvatarGender;
@@ -43,6 +44,7 @@ interface DemographicsLandingProps {
 export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
   activeStage,
   stageConfigReady,
+  lockedSections = [],
   modelsLoaded,
   modelsError,
   selectedAvatar,
@@ -54,14 +56,26 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
   onResumePostAccount,
   onRetryModels,
 }) => {
+  const lockedSectionSet = useMemo(() => new Set(lockedSections), [lockedSections]);
   const [name, setName] = useState(initialData?.name ?? '');
   const [age, setAge] = useState(initialData?.age ? String(initialData.age) : '');
   const [gender, setGender] = useState<GenderOption>(initialData?.gender ?? 'male');
   const [genderOther, setGenderOther] = useState(initialData?.genderOther ?? '');
-  const [section, setSection] = useState(initialData?.section ?? '');
+  const [section, setSection] = useState(() =>
+    initialData?.section && !lockedSections.includes(initialData.section)
+      ? initialData.section
+      : ''
+  );
   const [consented, setConsented] = useState(initialData?.consented ?? false);
   const [checkingName, setCheckingName] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (section && lockedSectionSet.has(section)) {
+      setErrorMsg(`"${section}" has been marked finished and locked by your administrator.`);
+      setSection('');
+    }
+  }, [lockedSectionSet, section]);
 
   const [loginName, setLoginName] = useState('');
   const [lookingUp, setLookingUp] = useState(false);
@@ -200,6 +214,10 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
     }
     if (!section.trim()) {
       setErrorMsg('Please select your course and section.');
+      return;
+    }
+    if (lockedSectionSet.has(section.trim())) {
+      setErrorMsg(`"${section.trim()}" has been marked finished and locked by your administrator.`);
       return;
     }
     if (gender === 'other' && !genderOther.trim()) {
@@ -397,12 +415,29 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                   <option value="" disabled>
                     Select section
                   </option>
-                  {COURSE_SECTIONS.map((item) => (
-                    <option key={item} value={item} className="text-slate-900 dark:text-white dark:bg-[#0D1B3E]">
-                      {item}
-                    </option>
-                  ))}
+                  {COURSE_SECTIONS.map((item) => {
+                    const isLocked = lockedSectionSet.has(item);
+                    return (
+                      <option
+                        key={item}
+                        value={item}
+                        disabled={isLocked}
+                        className={
+                          isLocked
+                            ? 'text-slate-400 dark:text-slate-500 bg-slate-100 dark:bg-[#091534]'
+                            : 'text-slate-900 dark:text-white dark:bg-[#0D1B3E]'
+                        }
+                      >
+                        {isLocked ? `${item} (Locked · Finished)` : item}
+                      </option>
+                    );
+                  })}
                 </select>
+                {lockedSections.length > 0 && (
+                  <p className="mt-1 text-[11px] text-amber-700 dark:text-amber-300">
+                    {lockedSections.length} finished section{lockedSections.length > 1 ? 's' : ''} locked by admin.
+                  </p>
+                )}
               </div>
             </div>
 
