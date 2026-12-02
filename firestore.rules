@@ -33,7 +33,11 @@ service cloud.firestore {
         && request.auth.token.email.lower() in [
           'boringassworld@gmail.com',
           'emmanuelroberttenorio@gmail.com',
-          'tenoriovenusirish@gmail.com'
+          'tenoriovenusirish@gmail.com',
+          'ashleysurnit@gmail.com',
+          'ciaraaneorticio@gmail.com',
+          'johnerictabigue@gmail.com',
+          'febietangalin177@gmail.com'
         ];
     }
 

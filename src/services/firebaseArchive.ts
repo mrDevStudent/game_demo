@@ -51,6 +51,10 @@ export const ADMIN_EMAILS: readonly string[] = [
   'boringassworld@gmail.com',
   'emmanuelroberttenorio@gmail.com',
   'tenoriovenusirish@gmail.com',
+  'ashleysurnit@gmail.com',
+  'ciaraaneorticio@gmail.com',
+  'johnerictabigue@gmail.com',
+  'febietangalin177@gmail.com',
 ];
 const COLLECTION_NAME = 'questSubmissions';
 const ACCOUNTS_COLLECTION = 'participantAccounts';
