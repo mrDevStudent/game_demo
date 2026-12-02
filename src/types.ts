@@ -31,7 +31,6 @@ export type Part4SectionId = 'CE' | 'RO' | 'AC' | 'AE';
 export type LikertScore = 1 | 2 | 3 | 4 | 5;
 
 export const COURSE_SECTIONS = [
-  'BSP 31001',
   'BSP 32001',
   'BSP 32002',
   'BSP 32003',

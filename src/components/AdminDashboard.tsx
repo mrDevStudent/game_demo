@@ -740,7 +740,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </span>
                   <span className="text-[11px] font-medium text-slate-500 dark:text-slate-300">
                     {lockedSections.length === 0
-                      ? 'All 12 sections open · Click a finished section to lock it'
+                      ? `All ${COURSE_SECTIONS.length} sections open · Click a finished section to lock it`
                       : `${lockedSections.length} of ${COURSE_SECTIONS.length} locked (disabled in Course & Section)`}
                   </span>
                 </div>
