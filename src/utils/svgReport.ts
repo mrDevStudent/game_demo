@@ -284,7 +284,7 @@ export function buildQuestReportSvg(record: QuestArchiveRecord): string {
   ${
     hasSurvey
       ? `
-  <text x="44" y="${surveySectionY}" font-size="13" font-weight="700" fill="#0f172a">PART IV · SURVEY QUESTIONNAIRE (${surveyList.length} ITEMS) · OVERALL MEAN ${surveyMean !== null ? `${surveyMean.toFixed(2)}/5` : '—'}</text>
+  <text x="44" y="${surveySectionY}" font-size="13" font-weight="700" fill="#0f172a">SURVEY QUESTIONNAIRE (${surveyList.length} ITEMS) · OVERALL MEAN ${surveyMean !== null ? `${surveyMean.toFixed(2)}/5` : '—'}</text>
   <text x="44" y="${surveySectionY + 20}" font-size="11" font-weight="600" fill="#475569">Subscale Means — CE: ${subscaleMean('CE')} · RO: ${subscaleMean('RO')} · AC: ${subscaleMean('AC')} · AE: ${subscaleMean('AE')}${typeof record.surveyDurationMs === 'number' ? ` · Time ${formatDuration(record.surveyDurationMs)}` : ''}</text>
   <rect x="44" y="${surveySectionY + 36}" width="1032" height="24" fill="#1e293b"/>
   <text x="58" y="${surveySectionY + 52}" font-size="10.5" font-weight="700" fill="#f8fafc">#</text>
@@ -534,7 +534,7 @@ export function buildArchiveCohortSvg(records: QuestArchiveRecord[]): string {
       ? `Post-Test: ${cohortPostRight} Right, ${cohortPostWrong} Wrong (${cohortPostAcc}%)`
       : 'Post-Test: Pending (0)'
   );
-  summaryParts.push(`Part IV Mean: ${cohortSurveyMean ? `${cohortSurveyMean}/5` : '—'}`);
+  summaryParts.push(`Survey Mean: ${cohortSurveyMean ? `${cohortSurveyMean}/5` : '—'}`);
 
   let cursorY = 36;
   const parts: string[] = [];
@@ -597,7 +597,7 @@ export function buildArchiveCohortSvg(records: QuestArchiveRecord[]): string {
     <text x="${colPostPct}" y="${rosterHeaderY + 17}" font-size="10.5" font-weight="700" fill="#1f2937">Post Score</text>
     <text x="${colTotR}" y="${rosterHeaderY + 17}" font-size="10.5" font-weight="700" fill="#1f2937">Total Right</text>
     <text x="${colTotW}" y="${rosterHeaderY + 17}" font-size="10.5" font-weight="700" fill="#1f2937">Total Wrong</text>
-    <text x="${colSurvey}" y="${rosterHeaderY + 17}" font-size="10.5" font-weight="700" fill="#1f2937">Part IV</text>
+    <text x="${colSurvey}" y="${rosterHeaderY + 17}" font-size="10.5" font-weight="700" fill="#1f2937">Survey</text>
     <text x="${colDate}" y="${rosterHeaderY + 17}" text-anchor="end" font-size="10.5" font-weight="700" fill="#1f2937">Recorded Date</text>
   `);
   cursorY += rowH;
@@ -895,10 +895,10 @@ export function buildArchiveCohortSvg(records: QuestArchiveRecord[]): string {
     cohortPostAcc
   );
 
-  // SECTION 5: Part IV Survey Matrix (always shown, even if no account has completed Part IV yet)
+  // SECTION 5: Survey Matrix (always shown, even if no account has completed the survey yet)
   cursorY += 28;
   parts.push(
-    `<text x="${padX}" y="${cursorY}" font-size="13" font-weight="700" fill="#111827">5. Part IV Survey Questionnaire Ratings (1–5 Likert)</text>`
+    `<text x="${padX}" y="${cursorY}" font-size="13" font-weight="700" fill="#111827">5. Survey Questionnaire Ratings (1–5 Likert)</text>`
   );
   cursorY += 12;
 

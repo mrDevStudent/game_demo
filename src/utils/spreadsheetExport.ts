@@ -274,7 +274,7 @@ function buildCohortSheets(records: QuestArchiveRecord[]): SheetSpec[] {
       { value: 'Post Score (%)', style: 1 },
       { value: 'Total Right', style: 1 },
       { value: 'Total Wrong', style: 1 },
-      { value: 'Part IV Mean (/5)', style: 1 },
+      { value: 'Survey Mean (/5)', style: 1 },
       { value: 'Recorded Date', style: 1 },
     ],
   ];
@@ -535,9 +535,9 @@ function buildCohortSheets(records: QuestArchiveRecord[]): SheetSpec[] {
     cohortPostAcc
   );
 
-  // Sheet 5: Part IV Survey
+  // Sheet 5: Survey
   const sheet5Rows: SheetCell[][] = [
-    [{ value: 'Part IV Survey Questionnaire Ratings (1–5 Likert)', style: 2 }],
+    [{ value: 'Survey Questionnaire Ratings (1–5 Likert)', style: 2 }],
     [],
     [
       { value: '#', style: 1 },
@@ -613,7 +613,7 @@ function buildCohortSheets(records: QuestArchiveRecord[]): SheetSpec[] {
     sheet3,
     sheet4,
     {
-      name: 'Part IV Survey',
+      name: 'Survey',
       colWidths: [6, 26, ...PART4_SURVEY_QUESTIONS.map(() => 6), 8, 8, 8, 8, 16],
       rows: sheet5Rows,
     },

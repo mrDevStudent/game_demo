@@ -143,7 +143,7 @@ export function countRecoveryProgress(snapshot: SessionRecoverySnapshot): {
     return {
       answered: Object.keys(snapshot.part4Ratings ?? {}).length,
       total: 20,
-      stageLabel: 'Part IV Survey',
+      stageLabel: 'Survey',
     };
   }
   if (snapshot.phase === 'pre_complete') {

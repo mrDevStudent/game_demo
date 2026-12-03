@@ -52,11 +52,17 @@ export const QuestionnaireOverlay: React.FC<QuestionnaireOverlayProps> = ({
   }, [submitted]);
 
   const handleSubmitChoice = useCallback(() => {
-    if (!question || draftSelected === null || submitted !== null) return;
-    decisionTimeMsRef.current = Math.max(0, Math.round(performance.now() - shownAtRef.current));
+    if (!question || draftSelected === null || submitted !== null || advancing) return;
+    const elapsedMs = Math.max(0, Math.round(performance.now() - shownAtRef.current));
+    decisionTimeMsRef.current = elapsedMs;
     soundEngine.playSfx('click');
+    if (stage === 'post') {
+      setAdvancing(true);
+      onSelectOption(draftSelected, elapsedMs);
+      return;
+    }
     setSubmitted(draftSelected);
-  }, [draftSelected, question, submitted]);
+  }, [advancing, draftSelected, onSelectOption, question, stage, submitted]);
 
   const handleContinue = useCallback(() => {
     if (!question || submitted === null || advancing) return;
@@ -226,15 +232,18 @@ export const QuestionnaireOverlay: React.FC<QuestionnaireOverlayProps> = ({
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 mt-4 pt-3 border-t border-slate-100 dark:border-[#2A4078]">
               <p className="text-[11px] text-slate-500 dark:text-slate-300 leading-snug">
                 {draftSelected
-                  ? `Option ${draftSelected} selected. You can still switch or press Submit Answer to confirm.`
+                  ? isPre
+                    ? `Option ${draftSelected} selected. You can still switch or press Submit Answer to confirm.`
+                    : `Option ${draftSelected} selected. Press ${continueLabel} to record and continue.`
                   : 'Select one response to continue.'}
               </p>
               <div className="flex items-center justify-end gap-2 shrink-0">
                 {draftSelected !== null && (
                   <button
                     type="button"
+                    disabled={advancing}
                     onClick={handleClearSelection}
-                    className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-2xl border border-slate-200 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3.5 py-2 text-xs font-semibold text-slate-600 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1E346E] hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap"
+                    className="min-h-[42px] inline-flex items-center justify-center gap-1.5 rounded-2xl border border-slate-200 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3.5 py-2 text-xs font-semibold text-slate-600 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1E346E] hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap disabled:opacity-50"
                   >
                     <RotateCcw className="w-3.5 h-3.5 shrink-0" />
                     <span>Clear selection</span>
@@ -242,7 +251,7 @@ export const QuestionnaireOverlay: React.FC<QuestionnaireOverlayProps> = ({
                 )}
                 <button
                   type="button"
-                  disabled={draftSelected === null}
+                  disabled={draftSelected === null || advancing}
                   onClick={handleSubmitChoice}
                   className={`tactile-tile shrink-0 min-h-[42px] inline-flex items-center justify-center gap-2 rounded-2xl border-b-[3px] px-5 py-2.5 text-xs sm:text-sm font-semibold text-white disabled:opacity-45 disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2 ${
                     isPre
@@ -250,7 +259,7 @@ export const QuestionnaireOverlay: React.FC<QuestionnaireOverlayProps> = ({
                       : 'bg-emerald-600 border-emerald-800 hover:bg-emerald-700 focus-visible:ring-emerald-600'
                   }`}
                 >
-                  <span>Submit Answer</span>
+                  <span>{isPre ? 'Submit Answer' : continueLabel}</span>
                   <ArrowRight className="w-4 h-4 shrink-0" />
                 </button>
               </div>

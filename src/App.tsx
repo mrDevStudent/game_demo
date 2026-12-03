@@ -826,7 +826,6 @@ export default function App() {
       completedAreasCount: number,
       isFinalArea: boolean
     ) => {
-      if (stage === 'post') return;
       const areaResult = calculateSingleAreaFeedback(stage, roomId, roomAnswers);
       setCompletedAreaFeedback({
         result: areaResult,

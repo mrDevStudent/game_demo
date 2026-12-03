@@ -914,7 +914,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               ? `Pre ${calculatePreScorePercent(rec.preAnswers)}% · Post Pending`
                               : `${formatDuration(rec.durationMs)} · Pre ${calculatePreScorePercent(rec.preAnswers)}% · Post ${calculatePostScorePercent(rec.answers)}%${
                                   (rec.surveyResponses?.length ?? 0) > 0
-                                    ? ` · IV ${calculatePart4Mean(rec.surveyResponses)?.toFixed(2)}`
+                                    ? ` · Survey ${calculatePart4Mean(rec.surveyResponses)?.toFixed(2)}`
                                     : ''
                                 }`}
                           </span>
@@ -1275,7 +1275,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       {draftSurveyResponses.length > 0 && (
                         <div>
                           <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-2">
-                            Edit Part IV Survey Questionnaire Ratings ({draftSurveyResponses.length})
+                            Edit Survey Questionnaire Ratings ({draftSurveyResponses.length})
                           </p>
                           <div className="max-h-56 overflow-y-auto studio-scroll rounded-xl border border-slate-200 dark:border-[#2A4078] divide-y divide-slate-100 dark:divide-[#1E3368]">
                             {draftSurveyResponses.map((item, idx) => {
@@ -1405,7 +1405,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             Active Cohort Master Data Sheet SVG ({activeCount} Active · {archivedCount} Archived Excluded)
                           </h3>
                           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                            Includes demographics, right/wrong totals, area breakdown, Pre &amp; Post Q1–Q20 multiple-choice answers, and Part IV survey ratings.
+                            Includes demographics, right/wrong totals, area breakdown, Pre &amp; Post Q1–Q20 multiple-choice answers, and Survey ratings.
                           </p>
                         </div>
                         <div className="flex flex-wrap items-center gap-2">

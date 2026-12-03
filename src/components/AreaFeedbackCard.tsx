@@ -197,7 +197,7 @@ export const AreaFeedbackModal: React.FC<AreaFeedbackModalProps> = ({
   const buttonLabel = isFinalArea
     ? isPre
       ? 'View Pre-Simulation Summary'
-      : 'Continue to Part IV Survey'
+      : 'Continue to Survey'
     : 'Continue to Next Area';
 
   return (

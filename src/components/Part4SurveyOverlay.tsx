@@ -168,7 +168,7 @@ export const Part4SurveyOverlay: React.FC<Part4SurveyOverlayProps> = ({
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-300 font-medium">
               <span className="inline-flex items-center gap-1.5 font-semibold text-emerald-700 dark:text-emerald-300">
                 <ClipboardCheck className="w-3.5 h-3.5 shrink-0" />
-                <span>Part IV. Survey Questionnaire</span>
+                <span>Survey Questionnaire</span>
               </span>
               <span aria-hidden="true">·</span>
               <span className="text-slate-700 dark:text-slate-200 font-semibold truncate">{participantName}</span>

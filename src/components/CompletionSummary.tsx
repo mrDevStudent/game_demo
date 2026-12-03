@@ -6,7 +6,9 @@ import {
   CAMPUS_ROOMS,
 } from '../data/questionnaires';
 import { calculatePart4Mean } from '../data/part4Survey';
-import { formatGenderDisplay, QuestResult } from '../types';
+import { calculateAreaFeedbackResults } from '../data/areaFeedback';
+import { AreaFeedbackCard } from './AreaFeedbackCard';
+import { formatGenderDisplay, QuestResult, RoomId } from '../types';
 
 interface CompletionSummaryProps {
   result: QuestResult;
@@ -31,6 +33,8 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
   onRestart,
 }) => {
   const [responseTab, setResponseTab] = useState<'pre' | 'post' | 'survey'>('post');
+  const [selectedArea, setSelectedArea] = useState<RoomId | 'all'>('classroom');
+  const [feedbackStageTab, setFeedbackStageTab] = useState<'post' | 'pre'>('post');
   const preScorePercent =
     result.preScorePercentOverride ?? calculatePreScorePercent(result.preAnswers);
   const preAnsweredCount =
@@ -38,8 +42,22 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
       ? result.preAnswers.length
       : (result.preAnsweredCountOverride ?? 20);
   const postScorePercent = calculatePostScorePercent(result.answers);
+  const scoreDiffPercent = postScorePercent - preScorePercent;
+  const formattedScoreDiff =
+    scoreDiffPercent > 0 ? `+${scoreDiffPercent}%` : `${scoreDiffPercent}%`;
   const surveyResponses = result.surveyResponses ?? [];
   const surveyMean = calculatePart4Mean(surveyResponses);
+  const postAreaFeedbackList = calculateAreaFeedbackResults('post', result.answers);
+  const preAreaFeedbackList =
+    result.preAnswers.length > 0 ? calculateAreaFeedbackResults('pre', result.preAnswers) : [];
+  const activeFeedbackList =
+    feedbackStageTab === 'pre' && preAreaFeedbackList.length > 0
+      ? preAreaFeedbackList
+      : postAreaFeedbackList;
+  const visibleAreaFeedback =
+    selectedArea === 'all'
+      ? activeFeedbackList
+      : activeFeedbackList.filter((item) => item.roomId === selectedArea);
 
   return (
     <div className="fixed inset-0 z-20 flex items-center justify-center px-3 pb-3 pt-16 sm:p-5 pointer-events-none">
@@ -47,7 +65,7 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
         <div className="text-center mb-5">
           <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-300 mb-1">
             {surveyResponses.length > 0
-              ? 'Pre-Simulation (20), Post-Simulation (20) & Part IV Survey (20) Completed'
+              ? 'Pre-Simulation (20), Post-Simulation (20) & Survey (20) Completed'
               : 'Pre-Simulation (20) & Post-Simulation (20) Completed'}
           </p>
           <h2 className="font-display text-2xl sm:text-[28px] font-bold tracking-tight text-slate-950 dark:text-white">
@@ -109,8 +127,8 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
           </div>
         </div>
 
-        {/* Clean 4-Metric Strip */}
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5 mb-5">
+        {/* Score Comparison Strip (First Sim vs Last Sim + Difference %) */}
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 mb-2.5">
           <div className="rounded-2xl bg-violet-50/75 dark:bg-[#1E2B62] border border-transparent dark:border-violet-400/30 p-3">
             <span className="block text-[11px] font-medium text-violet-900 dark:text-violet-200">Pre-Sim Score</span>
             <span className="font-mono-tabular text-xl font-bold text-[#6D28D9] dark:text-violet-300">
@@ -129,6 +147,40 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
               {result.totalAnswered}/20 items
             </span>
           </div>
+          <div
+            className={`rounded-2xl border p-3 ${
+              scoreDiffPercent > 0
+                ? 'bg-emerald-50/90 dark:bg-emerald-950/45 border-emerald-200/80 dark:border-emerald-500/35'
+                : scoreDiffPercent < 0
+                  ? 'bg-amber-50/90 dark:bg-amber-950/45 border-amber-200/80 dark:border-amber-500/35'
+                  : 'bg-[#F6F7FB] dark:bg-[#162856] border-transparent dark:border-[#2A4078]'
+            }`}
+          >
+            <span className="block text-[11px] font-medium text-slate-600 dark:text-slate-300">
+              Score Difference
+            </span>
+            <span
+              className={`font-mono-tabular text-xl font-bold ${
+                scoreDiffPercent > 0
+                  ? 'text-emerald-700 dark:text-emerald-300'
+                  : scoreDiffPercent < 0
+                    ? 'text-amber-700 dark:text-amber-300'
+                    : 'text-slate-800 dark:text-white'
+              }`}
+            >
+              {formattedScoreDiff}
+            </span>
+            <span className="block text-[10.5px] text-slate-500 dark:text-slate-300 mt-0.5">
+              {scoreDiffPercent > 0
+                ? `Improved from ${preScorePercent}% to ${postScorePercent}%`
+                : scoreDiffPercent < 0
+                  ? `Changed from ${preScorePercent}% to ${postScorePercent}%`
+                  : `Same score (${preScorePercent}% vs ${postScorePercent}%)`}
+            </span>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2.5 mb-5">
           <div className="rounded-2xl bg-[#F6F7FB] dark:bg-[#162856] border border-transparent dark:border-[#2A4078] p-3">
             <span className="block text-[11px] text-slate-500 dark:text-slate-300">Pre · Post Time</span>
             <span className="font-mono-tabular text-sm font-bold text-slate-900 dark:text-white mt-1 block">
@@ -174,6 +226,78 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
           </div>
         </div>
 
+        {/* Per-Area Score & System Feedback */}
+        <div className="mb-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                Area Score &amp; System Feedback
+              </p>
+              {preAreaFeedbackList.length > 0 && (
+                <div className="inline-flex rounded-xl bg-[#F2F4F8] dark:bg-[#162856] p-0.5 text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setFeedbackStageTab('post')}
+                    className={`rounded-lg px-2 py-0.5 transition-colors whitespace-nowrap ${
+                      feedbackStageTab === 'post'
+                        ? 'bg-emerald-600 text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
+                    }`}
+                  >
+                    Post
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFeedbackStageTab('pre')}
+                    className={`rounded-lg px-2 py-0.5 transition-colors whitespace-nowrap ${
+                      feedbackStageTab === 'pre'
+                        ? 'bg-[#6D28D9] text-white shadow-xs'
+                        : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
+                    }`}
+                  >
+                    Pre
+                  </button>
+                </div>
+              )}
+            </div>
+            <div className="inline-flex flex-wrap gap-1 rounded-xl bg-[#F2F4F8] dark:bg-[#162856] p-1 text-[11px] font-semibold">
+              {activeFeedbackList.map((item) => (
+                <button
+                  key={item.roomId}
+                  type="button"
+                  onClick={() => setSelectedArea(item.roomId)}
+                  className={`rounded-lg px-2 py-1 transition-colors whitespace-nowrap ${
+                    selectedArea === item.roomId
+                      ? feedbackStageTab === 'pre' && preAreaFeedbackList.length > 0
+                        ? 'bg-[#6D28D9] text-white shadow-xs'
+                        : 'bg-emerald-600 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
+                  }`}
+                >
+                  {item.areaLabel} ({item.percent}%)
+                </button>
+              ))}
+              <button
+                type="button"
+                onClick={() => setSelectedArea('all')}
+                className={`rounded-lg px-2 py-1 transition-colors whitespace-nowrap ${
+                  selectedArea === 'all'
+                    ? 'bg-[#111318] dark:bg-emerald-600 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
+                }`}
+              >
+                All 4
+              </button>
+            </div>
+          </div>
+
+          <div className="space-y-3">
+            {visibleAreaFeedback.map((item) => (
+              <AreaFeedbackCard key={`${item.stage}-${item.roomId}`} result={item} compact />
+            ))}
+          </div>
+        </div>
+
         {/* Recorded Responses */}
         <div className="mb-4">
           <div className="flex items-center justify-between gap-2 mb-2">
@@ -213,7 +337,7 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
                       : 'text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white'
                   }`}
                 >
-                  Part IV ({surveyResponses.length})
+                  Survey ({surveyResponses.length})
                 </button>
               )}
             </div>
@@ -262,7 +386,7 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
                 <>
                   {surveyMean !== null && (
                     <div className="flex items-center justify-between gap-3 py-2 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
-                      <span>Part IV Mean Rating ({surveyResponses.length} items)</span>
+                      <span>Survey Mean Rating ({surveyResponses.length} items)</span>
                       <span className="font-mono-tabular text-emerald-700 dark:text-emerald-300">{surveyMean.toFixed(2)} / 5.00</span>
                     </div>
                   )}
