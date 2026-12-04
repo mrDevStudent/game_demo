@@ -417,11 +417,12 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
 
         <button
           type="button"
+          disabled={archiveState === 'saving'}
           onClick={onRestart}
-          className="tactile-tile w-full min-h-[46px] flex items-center justify-center gap-2 rounded-2xl bg-[#6D28D9] border-b-[3px] border-[#4C1D95] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#5B21B6] whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6D28D9] focus-visible:ring-offset-2"
+          className="tactile-tile w-full min-h-[46px] flex items-center justify-center gap-2 rounded-2xl bg-[#6D28D9] border-b-[3px] border-[#4C1D95] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#5B21B6] disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#6D28D9] focus-visible:ring-offset-2"
         >
           <RotateCcw className="w-4 h-4 shrink-0" />
-          <span>Start New Session</span>
+          <span>{archiveState === 'saving' ? 'Archiving record… Please wait' : 'Start New Session'}</span>
         </button>
       </div>
     </div>

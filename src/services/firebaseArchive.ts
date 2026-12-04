@@ -14,6 +14,7 @@ import {
   getDocFromServer,
   getDocs,
   getFirestore,
+  initializeFirestore,
   limit,
   onSnapshot,
   orderBy,
@@ -44,7 +45,17 @@ import {
 } from '../types';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+export const db = (() => {
+  try {
+    return initializeFirestore(
+      app,
+      { experimentalAutoDetectLongPolling: true },
+      firebaseConfig.firestoreDatabaseId
+    );
+  } catch {
+    return getFirestore(app, firebaseConfig.firestoreDatabaseId);
+  }
+})();
 export const auth = getAuth(app);
 
 export const ADMIN_EMAILS: readonly string[] = [
@@ -533,6 +544,14 @@ export async function savePreSimulationAccount(preResult: PreSimulationResult): 
   try {
     await batch.commit();
   } catch (error) {
+    try {
+      const existingSnap = await getDocFromServer(doc(db, ACCOUNTS_COLLECTION, accountKey));
+      if (existingSnap.exists() && existingSnap.data().submissionId === submissionId) {
+        return;
+      }
+    } catch {
+      // Ignore verification lookup error and rethrow original write error
+    }
     handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
@@ -543,10 +562,21 @@ export async function savePostSimulationForAccount(
 ): Promise<string> {
   const path = `${COLLECTION_NAME}/${account.submissionId}`;
   const avatar: AvatarGender = result.character === 'male' ? 'male' : 'female';
-  const cleanSurveyDuration = Math.min(
-    7200000,
-    Math.max(0, Math.round(result.surveyDurationMs ?? 0))
-  );
+  const safeDuration = Number.isFinite(result.durationMs)
+    ? Math.min(7200000, Math.max(0, Math.round(result.durationMs)))
+    : 0;
+  const safeMoveTime = Number.isFinite(result.moveTimeMs)
+    ? Math.min(7200000, Math.max(0, Math.round(result.moveTimeMs)))
+    : 0;
+  const rawSurveyDuration = result.surveyDurationMs ?? 0;
+  const cleanSurveyDuration = Number.isFinite(rawSurveyDuration)
+    ? Math.min(7200000, Math.max(0, Math.round(rawSurveyDuration)))
+    : 0;
+  const cleanRoomOrder = (
+    result.roomOrder.length > 0
+      ? result.roomOrder
+      : Array.from(new Set(result.answers.map((a) => a.roomId)))
+  ).slice(0, 4);
   const cleanSurveyResponses = (result.surveyResponses ?? []).slice(0, 20);
 
   const batch = writeBatch(db);
@@ -554,13 +584,13 @@ export async function savePostSimulationForAccount(
   batch.update(doc(db, COLLECTION_NAME, account.submissionId), {
     stageStatus: 'completed' as SubmissionStageStatus,
     character: avatar,
-    durationMs: Math.min(7200000, Math.max(0, Math.round(result.durationMs))),
+    durationMs: safeDuration,
     surveyDurationMs: cleanSurveyDuration,
     totalAnswered: 20,
-    roomOrder: result.roomOrder.slice(0, 4),
+    roomOrder: cleanRoomOrder,
     answers: result.answers.slice(0, 20),
     surveyResponses: cleanSurveyResponses,
-    moveTimeMs: Math.min(7200000, Math.max(0, Math.round(result.moveTimeMs))),
+    moveTimeMs: safeMoveTime,
     events: result.events.slice(0, 500),
     samples: downsampleSpatialSamples(result.samples),
     updatedAt: serverTimestamp(),
@@ -576,6 +606,18 @@ export async function savePostSimulationForAccount(
     await batch.commit();
     return account.submissionId;
   } catch (error) {
+    try {
+      const existingSnap = await getDocFromServer(doc(db, ACCOUNTS_COLLECTION, account.accountKey));
+      if (
+        existingSnap.exists() &&
+        existingSnap.data().postCompleted === true &&
+        existingSnap.data().submissionId === account.submissionId
+      ) {
+        return account.submissionId;
+      }
+    } catch {
+      // Ignore verification lookup error and rethrow original write error
+    }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }

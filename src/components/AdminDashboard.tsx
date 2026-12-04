@@ -107,6 +107,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<'all' | ArchiveStatus>('all');
+  const [stageFilter, setStageFilter] = useState<'all' | 'pre_only' | 'completed'>('all');
+  const [sectionFilter, setSectionFilter] = useState<string>('all');
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const [editing, setEditing] = useState(false);
@@ -208,10 +210,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return unsub;
   }, [open, authReady, isAdmin]);
 
-  const filteredRecords = useMemo(() => {
+  const statusAndSectionRecords = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return records.filter((r) => {
       if (statusFilter !== 'all' && r.archiveStatus !== statusFilter) return false;
+      if (sectionFilter !== 'all' && r.demographics.section !== sectionFilter) return false;
       if (!q) return true;
       return (
         r.participant.toLowerCase().includes(q) ||
@@ -220,7 +223,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         r.adminNotes.toLowerCase().includes(q)
       );
     });
-  }, [records, searchQuery, statusFilter]);
+  }, [records, searchQuery, sectionFilter, statusFilter]);
+
+  const stageCounts = useMemo(() => {
+    let preOnly = 0;
+    let completed = 0;
+    for (const r of statusAndSectionRecords) {
+      if (r.stageStatus === 'pre_completed') preOnly += 1;
+      else completed += 1;
+    }
+    return {
+      all: statusAndSectionRecords.length,
+      preOnly,
+      completed,
+    };
+  }, [statusAndSectionRecords]);
+
+  const filteredRecords = useMemo(() => {
+    if (stageFilter === 'all') return statusAndSectionRecords;
+    return statusAndSectionRecords.filter((r) =>
+      stageFilter === 'pre_only'
+        ? r.stageStatus === 'pre_completed'
+        : r.stageStatus === 'completed'
+    );
+  }, [stageFilter, statusAndSectionRecords]);
 
   const selectedRecord = useMemo(
     () => records.find((r) => r.id === selectedId) ?? filteredRecords[0] ?? null,
@@ -815,17 +841,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[340px_1fr] overflow-y-auto lg:overflow-hidden">
             {/* Left Sidebar: Archive Records List */}
-            <aside className="border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-[#2A4078] bg-white dark:bg-[#0D1B3E] flex flex-col min-h-0 max-h-72 lg:max-h-none shrink-0">
-              <div className="p-3.5 border-b border-slate-200 dark:border-[#2A4078] space-y-2.5">
-                <div className="relative">
-                  <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-                  <input
-                    type="text"
-                    value={searchQuery}
-                    onChange={(e) => setSearchQuery(e.target.value)}
-                    placeholder="Search code, name, course & section…"
-                    className="w-full rounded-xl border border-slate-200 dark:border-[#2A4078] bg-[#F6F7FB] dark:bg-[#162856] pl-9 pr-3 py-2 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-400 focus:bg-white dark:focus:bg-[#1C3268] focus:border-[#6D28D9] dark:focus:border-violet-400 focus:outline-none"
-                  />
+            <aside className="border-b lg:border-b-0 lg:border-r border-slate-200 dark:border-[#2A4078] bg-white dark:bg-[#0D1B3E] flex flex-col min-h-0 max-h-[420px] lg:max-h-none shrink-0">
+              <div className="p-3 border-b border-slate-200 dark:border-[#2A4078] space-y-2">
+                <div className="flex gap-1.5">
+                  <div className="relative flex-1 min-w-0">
+                    <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                      placeholder="Search code, name, section…"
+                      className="w-full rounded-xl border border-slate-200 dark:border-[#2A4078] bg-[#F6F7FB] dark:bg-[#162856] pl-8 pr-2.5 py-1.5 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-400 focus:bg-white dark:focus:bg-[#1C3268] focus:border-[#6D28D9] dark:focus:border-violet-400 focus:outline-none"
+                    />
+                  </div>
+                  <select
+                    aria-label="Filter by course and section"
+                    value={sectionFilter}
+                    onChange={(e) => setSectionFilter(e.target.value)}
+                    className="rounded-xl border border-slate-200 dark:border-[#2A4078] bg-[#F6F7FB] dark:bg-[#162856] px-2 py-1.5 text-[11px] font-semibold text-slate-800 dark:text-white focus:border-[#6D28D9] dark:focus:border-violet-400 focus:outline-none shrink-0 max-w-[120px]"
+                  >
+                    <option value="all">All Sections</option>
+                    {COURSE_SECTIONS.map((sec) => (
+                      <option key={sec} value={sec}>
+                        {sec}
+                      </option>
+                    ))}
+                  </select>
                 </div>
 
                 <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#162856] border border-slate-200 dark:border-[#2A4078] text-[11px] font-semibold">
@@ -840,9 +881,36 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       key={key}
                       type="button"
                       onClick={() => setStatusFilter(key)}
-                      className={`rounded-md py-1.5 px-1 transition-colors whitespace-nowrap ${
+                      className={`rounded-md py-1 px-1 transition-colors whitespace-nowrap ${
                         statusFilter === key
                           ? 'bg-white dark:bg-[#253B73] text-slate-900 dark:text-white shadow-sm'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="grid grid-cols-3 gap-1 p-1 rounded-lg bg-slate-100 dark:bg-[#162856] border border-slate-200 dark:border-[#2A4078] text-[10.5px] font-semibold">
+                  {(
+                    [
+                      ['all', `All Stages (${stageCounts.all})`],
+                      ['pre_only', `Pre Only (${stageCounts.preOnly})`],
+                      ['completed', `Pre+Post (${stageCounts.completed})`],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setStageFilter(key)}
+                      className={`rounded-md py-1 px-1 transition-colors whitespace-nowrap ${
+                        stageFilter === key
+                          ? key === 'completed'
+                            ? 'bg-emerald-600 text-white shadow-sm'
+                            : key === 'pre_only'
+                              ? 'bg-[#6D28D9] text-white shadow-sm'
+                              : 'bg-white dark:bg-[#253B73] text-slate-900 dark:text-white shadow-sm'
                           : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
                       }`}
                     >
@@ -889,16 +957,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             {rec.participant}
                           </span>
                           <div className="flex items-center gap-1">
-                            {isPreOnly && (
+                            {isPreOnly ? (
                               <span className="rounded px-1.5 py-0.5 text-[10px] font-bold uppercase bg-blue-100 text-blue-800 dark:bg-violet-500/20 dark:text-violet-200">
                                 Pre Only
+                              </span>
+                            ) : (
+                              <span className="rounded px-1.5 py-0.5 text-[10px] font-bold uppercase bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-200">
+                                Pre+Post Done
                               </span>
                             )}
                             <span
                               className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
                                 rec.archiveStatus === 'archived'
                                   ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-300'
-                                  : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300'
+                                  : 'bg-slate-100 text-slate-700 dark:bg-[#1E346E] dark:text-slate-200'
                               }`}
                             >
                               {rec.archiveStatus}
@@ -947,9 +1019,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <span className="font-mono-tabular text-lg font-bold text-blue-700 dark:text-violet-300">
                           {selectedRecord.participant}
                         </span>
-                        {selectedRecord.stageStatus === 'pre_completed' && (
+                        {selectedRecord.stageStatus === 'pre_completed' ? (
                           <span className="rounded-md px-2 py-0.5 text-[11px] font-bold uppercase bg-blue-100 text-blue-800 dark:bg-violet-500/20 dark:text-violet-200">
-                            Pre-Sim Only
+                            Pre-Sim Only · Post Pending
+                          </span>
+                        ) : (
+                          <span className="rounded-md px-2 py-0.5 text-[11px] font-bold uppercase bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-200">
+                            Pre + Post Done
                           </span>
                         )}
                         <span

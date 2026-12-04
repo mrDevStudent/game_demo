@@ -47,6 +47,7 @@ export interface SessionRecoverySnapshot {
   part4SectionIndex: number;
   part4ElapsedMs: number;
   wasOfflineDuringSession: boolean;
+  archiveConfirmed?: boolean;
 }
 
 export type PendingSyncItem =

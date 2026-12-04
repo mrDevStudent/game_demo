@@ -85,6 +85,33 @@ function generateParticipantCode(): string {
   return Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
 }
 
+const ARCHIVE_TIMEOUT_MS = 12000;
+
+class ArchiveTimeoutError extends Error {
+  constructor() {
+    super('Archive request timed out');
+    this.name = 'ArchiveTimeoutError';
+  }
+}
+
+function withArchiveTimeout<T>(promise: Promise<T>, ms = ARCHIVE_TIMEOUT_MS): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      reject(new ArchiveTimeoutError());
+    }, ms);
+    promise.then(
+      (val) => {
+        window.clearTimeout(timer);
+        resolve(val);
+      },
+      (err) => {
+        window.clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
 export default function App() {
   const [phase, setPhase] = useState<SimPhase>('landing');
   const [activeStageMode, setActiveStageMode] = useState<SimulationStage>(
@@ -128,6 +155,7 @@ export default function App() {
     'saving'
   );
   const [archiveError, setArchiveError] = useState<string | null>(null);
+  const [archiveConfirmed, setArchiveConfirmed] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
 
   const [isOnline, setIsOnline] = useState<boolean>(() =>
@@ -189,6 +217,7 @@ export default function App() {
     elapsedMs: number;
   }>({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
   const wasOfflineDuringSessionRef = useRef(false);
+  const archiveConfirmedRef = useRef(false);
   const flushingSyncRef = useRef(false);
   const submitAnswerRef = useRef<
     ((option: OptionLetter, responseTimeMsOverride?: number) => void) | null
@@ -309,6 +338,7 @@ export default function App() {
       part4SectionIndex: part4DraftRef.current.sectionIndex,
       part4ElapsedMs: part4DraftRef.current.elapsedMs,
       wasOfflineDuringSession: wasOfflineDuringSessionRef.current,
+      archiveConfirmed: archiveConfirmedRef.current,
     };
   }, [
     activeAccount,
@@ -328,7 +358,7 @@ export default function App() {
     if (phase === 'landing') return;
     if (!demographics && !activeAccount && !preResult && !result) return;
     saveRecoverySnapshot(buildCurrentSnapshot());
-  }, [activeAccount, buildCurrentSnapshot, demographics, phase, preResult, result]);
+  }, [activeAccount, archiveConfirmed, buildCurrentSnapshot, demographics, phase, preResult, result]);
 
   const flushPendingSyncQueue = useCallback(async () => {
     if (flushingSyncRef.current) return;
@@ -346,9 +376,12 @@ export default function App() {
       for (const item of queue) {
         try {
           if (item.kind === 'pre') {
-            await savePreSimulationAccount(item.payload);
+            await withArchiveTimeout(savePreSimulationAccount(item.payload), ARCHIVE_TIMEOUT_MS);
           } else {
-            await savePostSimulationForAccount(item.result, item.account);
+            await withArchiveTimeout(
+              savePostSimulationForAccount(item.result, item.account),
+              ARCHIVE_TIMEOUT_MS
+            );
           }
           removePendingSyncItem(item.id);
           syncedIds.add(item.id);
@@ -366,9 +399,13 @@ export default function App() {
           (preResult && syncedIds.has(preResult.submissionId)) ||
           (result &&
             syncedIds.has(
-              result.submissionId ?? activeAccount?.submissionId ?? `post_${result.participant}`
+              result.submissionId ??
+                activeAccount?.submissionId ??
+                `post_${activeAccount?.accountKey ?? result.participant}`
             ))
         ) {
+          archiveConfirmedRef.current = true;
+          setArchiveConfirmed(true);
           setArchiveState('saved');
           setArchiveError(null);
         }
@@ -377,13 +414,30 @@ export default function App() {
         );
       }
     }
-  }, [activeAccount?.submissionId, preResult, result, showToast]);
+  }, [activeAccount?.accountKey, activeAccount?.submissionId, preResult, result, showToast]);
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || navigator.onLine) {
       void flushPendingSyncQueue();
     }
   }, [flushPendingSyncQueue]);
+
+  useEffect(() => {
+    if (pendingSyncCount === 0 || !isOnline) return;
+    const interval = window.setInterval(() => {
+      void flushPendingSyncQueue();
+    }, 15000);
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void flushPendingSyncQueue();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    return () => {
+      window.clearInterval(interval);
+      document.removeEventListener('visibilitychange', onVisibility);
+    };
+  }, [flushPendingSyncQueue, isOnline, pendingSyncCount]);
 
   useEffect(() => {
     const onOffline = () => {
@@ -516,6 +570,8 @@ export default function App() {
     part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
     setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
     wasOfflineDuringSessionRef.current = false;
+    archiveConfirmedRef.current = false;
+    setArchiveConfirmed(false);
     setCompletedAreaFeedback(null);
     setActiveAccount(null);
     setPreResult(null);
@@ -532,6 +588,8 @@ export default function App() {
     part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
     setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
     wasOfflineDuringSessionRef.current = false;
+    archiveConfirmedRef.current = false;
+    setArchiveConfirmed(false);
     setCompletedAreaFeedback(null);
     setActiveAccount(account);
     setPreAnswers([]);
@@ -566,38 +624,50 @@ export default function App() {
       updatedAtMs: Date.now(),
     });
 
+    enqueuePendingSync({
+      id: payload.submissionId,
+      kind: 'pre',
+      createdAtMs: Date.now(),
+      payload,
+    });
+    setPendingSyncCount(loadPendingSyncQueue().length);
+
+    archiveConfirmedRef.current = false;
+    setArchiveConfirmed(false);
     setArchiveState('saving');
     setArchiveError(null);
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      enqueuePendingSync({
-        id: payload.submissionId,
-        kind: 'pre',
-        createdAtMs: Date.now(),
-        payload,
-      });
-      setPendingSyncCount(loadPendingSyncQueue().length);
       setArchiveState('offline_queued');
       return;
     }
 
+    const writePromise = savePreSimulationAccount(payload);
+
     try {
-      await savePreSimulationAccount(payload);
+      await withArchiveTimeout(writePromise, ARCHIVE_TIMEOUT_MS);
       removePendingSyncItem(payload.submissionId);
       setPendingSyncCount(loadPendingSyncQueue().length);
+      archiveConfirmedRef.current = true;
+      setArchiveConfirmed(true);
       setArchiveState('saved');
     } catch (err) {
-      enqueuePendingSync({
-        id: payload.submissionId,
-        kind: 'pre',
-        createdAtMs: Date.now(),
-        payload,
-      });
       setPendingSyncCount(loadPendingSyncQueue().length);
-      if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        setArchiveState('offline_queued');
-      } else {
-        setArchiveState('offline_queued');
+      setArchiveState('offline_queued');
+      if (err instanceof ArchiveTimeoutError) {
+        setArchiveError(null);
+        void writePromise
+          .then(() => {
+            removePendingSyncItem(payload.submissionId);
+            setPendingSyncCount(loadPendingSyncQueue().length);
+            archiveConfirmedRef.current = true;
+            setArchiveConfirmed(true);
+            setArchiveState('saved');
+          })
+          .catch(() => {
+            // Item remains safely in pendingSyncQueue for background retry
+          });
+      } else if (typeof navigator === 'undefined' || navigator.onLine) {
         setArchiveError(err instanceof Error ? err.message : 'Save queued locally');
       }
     }
@@ -704,38 +774,53 @@ export default function App() {
         updatedAtMs: Date.now(),
       });
 
+      enqueuePendingSync({
+        id: syncId,
+        kind: 'post',
+        createdAtMs: Date.now(),
+        result: questResult,
+        account,
+      });
+      setPendingSyncCount(loadPendingSyncQueue().length);
+
+      archiveConfirmedRef.current = false;
+      setArchiveConfirmed(false);
       setArchiveState('saving');
       setArchiveError(null);
 
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        enqueuePendingSync({
-          id: syncId,
-          kind: 'post',
-          createdAtMs: Date.now(),
-          result: questResult,
-          account,
-        });
-        setPendingSyncCount(loadPendingSyncQueue().length);
         setArchiveState('offline_queued');
         return;
       }
 
+      const writePromise = savePostSimulationForAccount(questResult, account);
+
       try {
-        await savePostSimulationForAccount(questResult, account);
+        await withArchiveTimeout(writePromise, ARCHIVE_TIMEOUT_MS);
         removePendingSyncItem(syncId);
         setPendingSyncCount(loadPendingSyncQueue().length);
+        archiveConfirmedRef.current = true;
+        setArchiveConfirmed(true);
         setArchiveState('saved');
       } catch (err) {
-        enqueuePendingSync({
-          id: syncId,
-          kind: 'post',
-          createdAtMs: Date.now(),
-          result: questResult,
-          account,
-        });
         setPendingSyncCount(loadPendingSyncQueue().length);
         setArchiveState('offline_queued');
-        setArchiveError(err instanceof Error ? err.message : 'Save queued locally');
+        if (err instanceof ArchiveTimeoutError) {
+          setArchiveError(null);
+          void writePromise
+            .then(() => {
+              removePendingSyncItem(syncId);
+              setPendingSyncCount(loadPendingSyncQueue().length);
+              archiveConfirmedRef.current = true;
+              setArchiveConfirmed(true);
+              setArchiveState('saved');
+            })
+            .catch(() => {
+              // Item remains safely in pendingSyncQueue for background retry
+            });
+        } else if (typeof navigator === 'undefined' || navigator.onLine) {
+          setArchiveError(err instanceof Error ? err.message : 'Save queued locally');
+        }
       }
     },
     []
@@ -799,6 +884,8 @@ export default function App() {
     part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
     setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
     wasOfflineDuringSessionRef.current = false;
+    archiveConfirmedRef.current = false;
+    setArchiveConfirmed(false);
     setCompletedAreaFeedback(null);
     setRecoveryPrompt(null);
     setPendingPostResult(null);
@@ -858,6 +945,7 @@ export default function App() {
           part4SectionIndex: part4DraftRef.current.sectionIndex,
           part4ElapsedMs: part4DraftRef.current.elapsedMs,
           wasOfflineDuringSession: wasOfflineDuringSessionRef.current,
+          archiveConfirmed: archiveConfirmedRef.current,
         });
       }
     },
@@ -897,6 +985,7 @@ export default function App() {
           part4SectionIndex: sectionIndex,
           part4ElapsedMs: draftElapsedMs,
           wasOfflineDuringSession: wasOfflineDuringSessionRef.current,
+          archiveConfirmed: archiveConfirmedRef.current,
         });
       }
     },
@@ -954,25 +1043,36 @@ export default function App() {
 
     if (snap.phase === 'pre_complete' && snap.preResult) {
       const queued = loadPendingSyncQueue().some((q) => q.id === snap.preResult?.submissionId);
-      setArchiveState(queued ? (isOnline ? 'saving' : 'offline_queued') : 'saved');
-      if (queued && isOnline) {
-        void flushPendingSyncQueue();
+      if (snap.archiveConfirmed && !queued) {
+        archiveConfirmedRef.current = true;
+        setArchiveConfirmed(true);
+        setArchiveState('saved');
+      } else {
+        void persistPreSimulation(snap.preResult);
       }
     } else if (snap.phase === 'complete' && snap.result) {
       const syncId =
         snap.result.submissionId ??
         snap.activeAccount?.submissionId ??
-        `post_${snap.result.participant}`;
+        `post_${snap.activeAccount?.accountKey ?? snap.result.participant}`;
       const queued = loadPendingSyncQueue().some((q) => q.id === syncId);
-      setArchiveState(queued ? (isOnline ? 'saving' : 'offline_queued') : 'saved');
-      if (queued && isOnline) {
-        void flushPendingSyncQueue();
+      if (snap.archiveConfirmed && !queued) {
+        archiveConfirmedRef.current = true;
+        setArchiveConfirmed(true);
+        setArchiveState('saved');
+      } else if (snap.activeAccount) {
+        void persistPostResult(snap.result, snap.activeAccount);
+      } else {
+        setArchiveState(queued ? (isOnline ? 'saving' : 'offline_queued') : 'offline_queued');
+        if (queued && isOnline) {
+          void flushPendingSyncQueue();
+        }
       }
     }
 
     setPhase(snap.phase);
     showToast('Resumed saved participant progress');
-  }, [flushPendingSyncQueue, isOnline, recoveryPrompt, showToast]);
+  }, [flushPendingSyncQueue, isOnline, persistPostResult, persistPreSimulation, recoveryPrompt, showToast]);
 
   const handleListAccountsSafe = useCallback(async (): Promise<ParticipantAccount[]> => {
     const cachedActive = loadCachedAccounts().filter(
@@ -983,14 +1083,22 @@ export default function App() {
     }
     try {
       const remoteActive = await listParticipantAccounts();
+      const pendingQueue = loadPendingSyncQueue();
       const pendingPreKeys = new Set(
-        loadPendingSyncQueue()
+        pendingQueue
           .filter((item) => item.kind === 'pre')
           .map((item) => item.payload.accountKey)
       );
-      const pendingLocalAccounts = cachedActive.filter((acc) =>
-        pendingPreKeys.has(acc.accountKey)
+      const pendingPostKeys = new Set(
+        pendingQueue
+          .filter((item) => item.kind === 'post')
+          .map((item) => item.account.accountKey)
       );
+      const pendingLocalAccounts = cachedActive
+        .filter((acc) => pendingPreKeys.has(acc.accountKey) || pendingPostKeys.has(acc.accountKey))
+        .map((acc) =>
+          pendingPostKeys.has(acc.accountKey) ? { ...acc, postCompleted: true } : acc
+        );
       const merged = mergeAccounts(pendingLocalAccounts, remoteActive);
       replaceCachedAccounts(merged);
       return merged;
@@ -1025,8 +1133,14 @@ export default function App() {
             removeCachedAccount(remote.accountKey);
             return includeArchived ? remote : null;
           }
+          const hasPendingPostSync = loadPendingSyncQueue().some(
+            (item) =>
+              item.kind === 'post' &&
+              (item.account.accountKey === remote.accountKey ||
+                item.account.submissionId === remote.submissionId)
+          );
           const finalAcc =
-            cachedMatch && cachedMatch.postCompleted && !remote.postCompleted
+            hasPendingPostSync && !remote.postCompleted
               ? { ...remote, postCompleted: true }
               : remote;
           upsertCachedAccount(finalAcc);
