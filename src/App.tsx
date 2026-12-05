@@ -30,6 +30,8 @@ import {
   computeParticipantAccountKey,
   listParticipantAccounts,
   lookupParticipantAccount,
+  markCloudRecoveryResolved,
+  reportPendingSyncItemToCloud,
   savePostSimulationForAccount,
   savePreSimulationAccount,
   SimulationModeMeta,
@@ -419,6 +421,13 @@ export default function App() {
         try {
           await withArchiveTimeout(writePromise, BACKGROUND_SYNC_TIMEOUT_MS);
           removePendingSyncItem(item.id);
+          void markCloudRecoveryResolved(
+            item.kind === 'pre'
+              ? item.payload.submissionId
+              : item.account.submissionId || item.id,
+            item.kind,
+            'resolved'
+          );
           syncedIds.add(item.id);
           syncedCount += 1;
         } catch (err) {
@@ -428,14 +437,32 @@ export default function App() {
               : formatArchiveError(err);
           latestErr = msg;
           updatePendingSyncItemError(item.id, msg);
+          void reportPendingSyncItemToCloud({
+            ...item,
+            lastError: msg,
+            lastAttemptAtMs: Date.now(),
+          });
           if (err instanceof ArchiveTimeoutError) {
             void writePromise
               .then(() => {
                 removePendingSyncItem(item.id);
+                void markCloudRecoveryResolved(
+                  item.kind === 'pre'
+                    ? item.payload.submissionId
+                    : item.account.submissionId || item.id,
+                  item.kind,
+                  'resolved'
+                );
                 setPendingSyncCount(loadPendingSyncQueue().length);
               })
               .catch((lateErr) => {
-                updatePendingSyncItemError(item.id, formatArchiveError(lateErr));
+                const lateMsg = formatArchiveError(lateErr);
+                updatePendingSyncItemError(item.id, lateMsg);
+                void reportPendingSyncItemToCloud({
+                  ...item,
+                  lastError: lateMsg,
+                  lastAttemptAtMs: Date.now(),
+                });
               });
           }
         }
@@ -705,21 +732,32 @@ export default function App() {
     try {
       await withArchiveTimeout(writePromise, ARCHIVE_TIMEOUT_MS);
       removePendingSyncItem(payload.submissionId);
+      void markCloudRecoveryResolved(payload.submissionId, 'pre', 'resolved');
       setPendingSyncCount(loadPendingSyncQueue().length);
       archiveConfirmedRef.current = true;
       setArchiveConfirmed(true);
       setArchiveState('saved');
       setArchiveError(null);
     } catch (err) {
+      const queuedAtMs = Date.now();
       setPendingSyncCount(loadPendingSyncQueue().length);
       setArchiveState('offline_queued');
       if (err instanceof ArchiveTimeoutError) {
         const timeoutMsg = 'Upload timed out waiting for server response.';
         updatePendingSyncItemError(payload.submissionId, timeoutMsg);
+        void reportPendingSyncItemToCloud({
+          id: payload.submissionId,
+          kind: 'pre',
+          createdAtMs: queuedAtMs,
+          payload,
+          lastError: timeoutMsg,
+          lastAttemptAtMs: queuedAtMs,
+        });
         setArchiveError(timeoutMsg);
         void writePromise
           .then(() => {
             removePendingSyncItem(payload.submissionId);
+            void markCloudRecoveryResolved(payload.submissionId, 'pre', 'resolved');
             setPendingSyncCount(loadPendingSyncQueue().length);
             archiveConfirmedRef.current = true;
             setArchiveConfirmed(true);
@@ -729,11 +767,27 @@ export default function App() {
           .catch((lateErr) => {
             const lateMsg = formatArchiveError(lateErr);
             updatePendingSyncItemError(payload.submissionId, lateMsg);
+            void reportPendingSyncItemToCloud({
+              id: payload.submissionId,
+              kind: 'pre',
+              createdAtMs: queuedAtMs,
+              payload,
+              lastError: lateMsg,
+              lastAttemptAtMs: Date.now(),
+            });
             setArchiveError(lateMsg);
           });
       } else {
         const msg = formatArchiveError(err);
         updatePendingSyncItemError(payload.submissionId, msg);
+        void reportPendingSyncItemToCloud({
+          id: payload.submissionId,
+          kind: 'pre',
+          createdAtMs: queuedAtMs,
+          payload,
+          lastError: msg,
+          lastAttemptAtMs: queuedAtMs,
+        });
         setArchiveError(msg);
       }
     }
@@ -865,21 +919,33 @@ export default function App() {
       try {
         await withArchiveTimeout(writePromise, ARCHIVE_TIMEOUT_MS);
         removePendingSyncItem(syncId);
+        void markCloudRecoveryResolved(account.submissionId || syncId, 'post', 'resolved');
         setPendingSyncCount(loadPendingSyncQueue().length);
         archiveConfirmedRef.current = true;
         setArchiveConfirmed(true);
         setArchiveState('saved');
         setArchiveError(null);
       } catch (err) {
+        const queuedAtMs = Date.now();
         setPendingSyncCount(loadPendingSyncQueue().length);
         setArchiveState('offline_queued');
         if (err instanceof ArchiveTimeoutError) {
           const timeoutMsg = 'Upload timed out waiting for server response.';
           updatePendingSyncItemError(syncId, timeoutMsg);
+          void reportPendingSyncItemToCloud({
+            id: syncId,
+            kind: 'post',
+            createdAtMs: queuedAtMs,
+            result: questResult,
+            account,
+            lastError: timeoutMsg,
+            lastAttemptAtMs: queuedAtMs,
+          });
           setArchiveError(timeoutMsg);
           void writePromise
             .then(() => {
               removePendingSyncItem(syncId);
+              void markCloudRecoveryResolved(account.submissionId || syncId, 'post', 'resolved');
               setPendingSyncCount(loadPendingSyncQueue().length);
               archiveConfirmedRef.current = true;
               setArchiveConfirmed(true);
@@ -889,11 +955,29 @@ export default function App() {
             .catch((lateErr) => {
               const lateMsg = formatArchiveError(lateErr);
               updatePendingSyncItemError(syncId, lateMsg);
+              void reportPendingSyncItemToCloud({
+                id: syncId,
+                kind: 'post',
+                createdAtMs: queuedAtMs,
+                result: questResult,
+                account,
+                lastError: lateMsg,
+                lastAttemptAtMs: Date.now(),
+              });
               setArchiveError(lateMsg);
             });
         } else {
           const msg = formatArchiveError(err);
           updatePendingSyncItemError(syncId, msg);
+          void reportPendingSyncItemToCloud({
+            id: syncId,
+            kind: 'post',
+            createdAtMs: queuedAtMs,
+            result: questResult,
+            account,
+            lastError: msg,
+            lastAttemptAtMs: queuedAtMs,
+          });
           setArchiveError(msg);
         }
       }

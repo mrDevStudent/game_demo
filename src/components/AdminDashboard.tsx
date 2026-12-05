@@ -39,14 +39,18 @@ import {
   adminRecoverQueuedItem,
   AdminRecoveryResult,
   checkIsAdminUser,
+  markCloudRecoveryResolved,
+  reportPendingSyncItemToCloud,
   setActiveSimulationStage,
   setLockedSectionsConfig,
   signInAdminWithGoogle,
   signOutAdmin,
   SimulationModeMeta,
   subscribeArchiveRecords,
+  subscribeSyncRecoveryQueue,
   subscribeToAuth,
   syncArchivedParticipantAccounts,
+  SyncRecoveryRecord,
   toggleArchiveRecordStatus,
   updateArchiveRecord,
 } from '../services/firebaseArchive';
@@ -142,6 +146,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [savingSectionLocks, setSavingSectionLocks] = useState(false);
   const [sectionLocksOpen, setSectionLocksOpen] = useState(true);
   const [localQueueItems, setLocalQueueItems] = useState<PendingSyncItem[]>([]);
+  const [cloudRecoveryItems, setCloudRecoveryItems] = useState<SyncRecoveryRecord[]>([]);
+  const [cloudRecoveryError, setCloudRecoveryError] = useState<string | null>(null);
   const [flushingLocalQueue, setFlushingLocalQueue] = useState(false);
   const [localQueueStatus, setLocalQueueStatus] = useState<string | null>(null);
   const [recentSyncedItems, setRecentSyncedItems] = useState<AdminRecoveryResult[]>([]);
@@ -211,10 +217,84 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     void syncArchivedParticipantAccounts(records);
   }, [open, authReady, isAdmin, records]);
 
+  const reportedLocalRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
     if (!open || !authReady || !isAdmin) return;
     setLocalQueueItems(loadPendingSyncQueue());
   }, [open, authReady, isAdmin, pendingSyncCount]);
+
+  useEffect(() => {
+    if (!open || !authReady || !isAdmin || localQueueItems.length === 0) return;
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    for (const qItem of localQueueItems) {
+      const sig = `${qItem.id}:${qItem.kind}:${qItem.lastError ?? ''}`;
+      if (reportedLocalRef.current.has(sig)) continue;
+      reportedLocalRef.current.add(sig);
+      void reportPendingSyncItemToCloud(qItem);
+    }
+  }, [open, authReady, isAdmin, localQueueItems]);
+
+  useEffect(() => {
+    if (!open || !authReady || !isAdmin || loadingRecords || records.length === 0 || localQueueItems.length === 0) {
+      return;
+    }
+    const confirmedItems: PendingSyncItem[] = [];
+    for (const qItem of localQueueItems) {
+      const subId =
+        qItem.kind === 'pre'
+          ? qItem.payload.submissionId
+          : qItem.account.submissionId || qItem.id;
+      const match = records.find((r) => r.id === subId);
+      if (match && (qItem.kind === 'pre' || match.stageStatus === 'completed')) {
+        confirmedItems.push(qItem);
+      }
+    }
+    if (confirmedItems.length === 0) return;
+    for (const qItem of confirmedItems) {
+      removePendingSyncItem(qItem.id);
+      const subId =
+        qItem.kind === 'pre'
+          ? qItem.payload.submissionId
+          : qItem.account.submissionId || qItem.id;
+      void markCloudRecoveryResolved(subId, qItem.kind, 'resolved', authUser?.email ?? undefined);
+    }
+    setLocalQueueItems(loadPendingSyncQueue());
+    onPendingQueueChanged?.();
+    setRecentSyncedItems((prev) => {
+      const seen = new Set(prev.map((r) => `${r.submissionId}:${r.kind}`));
+      const additions: AdminRecoveryResult[] = confirmedItems
+        .map((qItem) => ({
+          outcome: 'already_saved' as const,
+          submissionId:
+            qItem.kind === 'pre' ? qItem.payload.submissionId : qItem.account.submissionId,
+          participant:
+            qItem.kind === 'pre'
+              ? qItem.payload.participant
+              : qItem.result.participant || qItem.account.participant,
+          name:
+            qItem.kind === 'pre'
+              ? qItem.payload.demographics.name
+              : qItem.account.demographics.name,
+          kind: qItem.kind,
+        }))
+        .filter((r) => !seen.has(`${r.submissionId}:${r.kind}`));
+      return [...additions, ...prev].slice(0, 12);
+    });
+  }, [authReady, authUser?.email, isAdmin, loadingRecords, localQueueItems, onPendingQueueChanged, open, records]);
+
+  useEffect(() => {
+    if (!open || !authReady || !isAdmin) return;
+    setCloudRecoveryError(null);
+    return subscribeSyncRecoveryQueue(
+      (items) => {
+        setCloudRecoveryItems(items);
+      },
+      (err) => {
+        setCloudRecoveryError(err.message);
+      }
+    );
+  }, [open, authReady, isAdmin]);
 
   useEffect(() => {
     if (!open || !authReady || !isAdmin) {
@@ -326,6 +406,65 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
     return counts;
   }, [activeRecords]);
+
+  const mergedRecoveryQueue = useMemo(() => {
+    type MergedQueueEntry = {
+      key: string;
+      item: PendingSyncItem;
+      localId?: string;
+      cloudRecord?: SyncRecoveryRecord;
+      hasLocal: boolean;
+      hasCloud: boolean;
+      sortTimeMs: number;
+    };
+    const byKey = new Map<string, MergedQueueEntry>();
+
+    for (const qItem of localQueueItems) {
+      const subId =
+        qItem.kind === 'pre'
+          ? qItem.payload.submissionId
+          : qItem.account.submissionId || qItem.id;
+      const key = `${qItem.kind}:${subId}`;
+      byKey.set(key, {
+        key,
+        item: qItem,
+        localId: qItem.id,
+        hasLocal: true,
+        hasCloud: false,
+        sortTimeMs: qItem.lastAttemptAtMs ?? qItem.createdAtMs,
+      });
+    }
+
+    for (const rec of cloudRecoveryItems) {
+      const key = `${rec.kind}:${rec.submissionId}`;
+      const existing = byKey.get(key);
+      if (existing) {
+        const mergedItem: PendingSyncItem = {
+          ...existing.item,
+          lastError: existing.item.lastError || rec.lastError || undefined,
+          lastAttemptAtMs: existing.item.lastAttemptAtMs ?? rec.lastAttemptAtMs,
+        };
+        byKey.set(key, {
+          ...existing,
+          item: mergedItem,
+          cloudRecord: rec,
+          hasCloud: true,
+          sortTimeMs: Math.max(existing.sortTimeMs, rec.updatedAtMs),
+        });
+      } else {
+        byKey.set(key, {
+          key,
+          item: rec.item,
+          cloudRecord: rec,
+          hasLocal: false,
+          hasCloud: true,
+          sortTimeMs: rec.updatedAtMs,
+        });
+      }
+    }
+
+    return Array.from(byKey.values()).sort((a, b) => b.sortTimeMs - a.sortTimeMs);
+  }, [cloudRecoveryItems, localQueueItems]);
 
   if (!open) return null;
 
@@ -591,35 +730,68 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       let syncedTotal = 0;
       let latestErr: string | null = null;
       const newlySynced: AdminRecoveryResult[] = [];
+      const resolvedKeys = new Set<string>();
 
-      if (onFlushPendingSync) {
+      if (onFlushPendingSync && initialItems.length > 0) {
         const res = await onFlushPendingSync();
         syncedTotal += res.syncedCount;
         latestErr = res.lastError;
         const afterStandardFlushIds = new Set(loadPendingSyncQueue().map((x) => x.id));
         for (const item of initialItems) {
           if (!afterStandardFlushIds.has(item.id)) {
-            newlySynced.push(describeQueueItem(item));
+            const desc = describeQueueItem(item);
+            newlySynced.push(desc);
+            resolvedKeys.add(`${desc.kind}:${desc.submissionId}`);
           }
         }
       }
 
-      const stillQueued = loadPendingSyncQueue();
-      if (stillQueued.length > 0 && authUser?.email) {
-        let adminRecovered = 0;
-        for (const item of stillQueued) {
+      const remainingLocal = loadPendingSyncQueue();
+      const pendingEntriesToRecover = new Map<
+        string,
+        { item: PendingSyncItem; localId?: string }
+      >();
+      for (const item of remainingLocal) {
+        const subId =
+          item.kind === 'pre'
+            ? item.payload.submissionId
+            : item.account.submissionId || item.id;
+        pendingEntriesToRecover.set(`${item.kind}:${subId}`, {
+          item,
+          localId: item.id,
+        });
+      }
+      for (const rec of cloudRecoveryItems) {
+        const key = `${rec.kind}:${rec.submissionId}`;
+        if (!resolvedKeys.has(key) && !pendingEntriesToRecover.has(key)) {
+          pendingEntriesToRecover.set(key, { item: rec.item });
+        }
+      }
+
+      let failedCount = 0;
+      if (pendingEntriesToRecover.size > 0 && authUser?.email) {
+        for (const entry of pendingEntriesToRecover.values()) {
           try {
-            const recovered = await adminRecoverQueuedItem(item, authUser.email);
-            removePendingSyncItem(item.id);
+            const recovered = await adminRecoverQueuedItem(entry.item, authUser.email);
+            if (entry.localId) {
+              removePendingSyncItem(entry.localId);
+            }
             newlySynced.push(recovered);
-            adminRecovered += 1;
+            syncedTotal += 1;
           } catch (err) {
+            failedCount += 1;
             const msg = extractReadableError(err);
             latestErr = msg;
-            updatePendingSyncItemError(item.id, msg);
+            if (entry.localId) {
+              updatePendingSyncItemError(entry.localId, msg);
+              void reportPendingSyncItemToCloud({
+                ...entry.item,
+                lastError: msg,
+                lastAttemptAtMs: Date.now(),
+              });
+            }
           }
         }
-        syncedTotal += adminRecovered;
       }
 
       appendSyncedResults(newlySynced);
@@ -630,15 +802,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       const remaining = loadPendingSyncQueue();
       setLocalQueueItems(remaining);
       onPendingQueueChanged?.();
-      if (remaining.length === 0) {
+      if (failedCount === 0 && remaining.length === 0) {
         setLocalQueueStatus(
           syncedTotal > 0
             ? `Saved ${syncedTotal} queued submission${syncedTotal > 1 ? 's' : ''} to Cloud Archive.`
-            : 'Local sync queue is now empty.'
+            : 'Sync recovery queue is now clear.'
         );
       } else {
+        const stillPending = Math.max(remaining.length, failedCount);
         setLocalQueueStatus(
-          `${syncedTotal} synced, ${remaining.length} still queued${latestErr ? ` · Error: ${latestErr}` : ''}.`
+          `${syncedTotal} synced, ${stillPending} still pending${latestErr ? ` · Error: ${latestErr}` : ''}.`
         );
       }
     } finally {
@@ -646,15 +819,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
-  const handleAdminRecoverSingleItem = async (item: PendingSyncItem) => {
+  const handleAdminRecoverSingleEntry = async (entry: {
+    item: PendingSyncItem;
+    localId?: string;
+  }) => {
     if (!authUser?.email || flushingLocalQueue) return;
     setFlushingLocalQueue(true);
     setLocalQueueStatus(null);
     try {
-      const recovered = await adminRecoverQueuedItem(item, authUser.email);
-      removePendingSyncItem(item.id);
-      setLocalQueueItems(loadPendingSyncQueue());
-      onPendingQueueChanged?.();
+      const recovered = await adminRecoverQueuedItem(entry.item, authUser.email);
+      if (entry.localId) {
+        removePendingSyncItem(entry.localId);
+        setLocalQueueItems(loadPendingSyncQueue());
+        onPendingQueueChanged?.();
+      }
       appendSyncedResults([recovered]);
       handleViewSyncedInArchive(recovered.submissionId);
       setLocalQueueStatus(
@@ -664,29 +842,55 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       );
     } catch (err) {
       const msg = extractReadableError(err);
-      updatePendingSyncItemError(item.id, msg);
-      setLocalQueueItems(loadPendingSyncQueue());
+      if (entry.localId) {
+        updatePendingSyncItemError(entry.localId, msg);
+        setLocalQueueItems(loadPendingSyncQueue());
+      }
+      void reportPendingSyncItemToCloud({
+        ...entry.item,
+        lastError: msg,
+        lastAttemptAtMs: Date.now(),
+      });
       setLocalQueueStatus(`Recovery failed: ${msg}`);
     } finally {
       setFlushingLocalQueue(false);
     }
   };
 
-  const handleDismissQueuedItem = (id: string) => {
-    removePendingSyncItem(id);
-    setLocalQueueItems(loadPendingSyncQueue());
-    onPendingQueueChanged?.();
-    setLocalQueueStatus('Removed item from this browser’s local queue.');
+  const handleDismissQueueEntry = async (entry: {
+    localId?: string;
+    cloudRecord?: SyncRecoveryRecord;
+  }) => {
+    if (flushingLocalQueue) return;
+    setFlushingLocalQueue(true);
+    try {
+      if (entry.localId) {
+        removePendingSyncItem(entry.localId);
+        setLocalQueueItems(loadPendingSyncQueue());
+        onPendingQueueChanged?.();
+      }
+      if (entry.cloudRecord && authUser?.email) {
+        await markCloudRecoveryResolved(
+          entry.cloudRecord.submissionId,
+          entry.cloudRecord.kind,
+          'dismissed',
+          authUser.email
+        );
+      }
+      setLocalQueueStatus('Dismissed item from the active recovery queue.');
+    } finally {
+      setFlushingLocalQueue(false);
+    }
   };
 
   const handleDownloadLocalQueueBackup = () => {
-    const items = loadPendingSyncQueue();
+    const items = mergedRecoveryQueue.map((e) => e.item);
     if (items.length === 0) return;
     const blob = new Blob([JSON.stringify(items, null, 2)], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = `ethos-queued-device-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    a.download = `ethos-queued-recovery-backup-${new Date().toISOString().slice(0, 10)}.json`;
     document.body.appendChild(a);
     a.click();
     a.remove();
@@ -1071,18 +1275,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             )}
 
-            {localQueueItems.length > 0 && (
+            {(mergedRecoveryQueue.length > 0 || localQueueStatus || cloudRecoveryError) && (
               <div className="border-b border-amber-200 dark:border-amber-500/40 bg-amber-50/90 dark:bg-amber-950/40 px-4 sm:px-5 py-2.5 shrink-0 space-y-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="flex items-center gap-2 text-xs font-bold text-amber-900 dark:text-amber-200">
                     <WifiOff className="w-3.5 h-3.5 shrink-0" />
                     <span>
-                      Local Device Sync Queue ({localQueueItems.length} unsynced record
-                      {localQueueItems.length > 1 ? 's' : ''} on this browser)
+                      {mergedRecoveryQueue.length > 0
+                        ? `Unsynced & Recovery Queue (${mergedRecoveryQueue.length} record${mergedRecoveryQueue.length > 1 ? 's' : ''} visible to all admins)`
+                        : 'Unsynced & Recovery Queue'}
                     </span>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    {onFlushPendingSync && (
+                  {mergedRecoveryQueue.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-2">
                       <button
                         type="button"
                         disabled={flushingLocalQueue}
@@ -1092,97 +1297,127 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <RefreshCw
                           className={`w-3 h-3 ${flushingLocalQueue ? 'animate-spin' : ''}`}
                         />
-                        <span>{flushingLocalQueue ? 'Syncing…' : 'Retry Cloud Sync'}</span>
+                        <span>{flushingLocalQueue ? 'Syncing…' : 'Force Sync All (Admin)'}</span>
                       </button>
-                    )}
-                    <button
-                      type="button"
-                      onClick={handleDownloadLocalQueueBackup}
-                      className="inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-500/50 bg-white dark:bg-[#162856] px-2.5 py-1 text-[11px] font-semibold text-amber-900 dark:text-amber-200 hover:bg-amber-100/60 transition-colors"
-                    >
-                      <Download className="w-3 h-3" />
-                      <span>Download Queue Backup (.json)</span>
-                    </button>
-                  </div>
+                      <button
+                        type="button"
+                        onClick={handleDownloadLocalQueueBackup}
+                        className="inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-500/50 bg-white dark:bg-[#162856] px-2.5 py-1 text-[11px] font-semibold text-amber-900 dark:text-amber-200 hover:bg-amber-100/60 transition-colors"
+                      >
+                        <Download className="w-3 h-3" />
+                        <span>Download Queue Backup (.json)</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
                 {localQueueStatus && (
                   <p className="text-[11px] font-semibold text-amber-950 dark:text-amber-100">
                     {localQueueStatus}
                   </p>
                 )}
-                <div className="flex flex-wrap gap-2">
-                  {localQueueItems.map((qItem) => {
-                    const name =
-                      qItem.kind === 'pre'
-                        ? qItem.payload.demographics.name
-                        : qItem.account.demographics.name;
-                    const code =
-                      qItem.kind === 'pre'
-                        ? qItem.payload.participant
-                        : qItem.result.participant || qItem.account.participant;
-                    const subId =
-                      qItem.kind === 'pre'
-                        ? qItem.payload.submissionId
-                        : qItem.account.submissionId;
-                    const exactServerMatch = records.find((r) => r.id === subId);
-                    const nameServerMatch = !exactServerMatch
-                      ? records.find(
-                          (r) =>
-                            r.demographics.name.trim().toLowerCase() ===
-                            name.trim().toLowerCase()
-                        )
-                      : undefined;
-                    const serverHint = exactServerMatch
-                      ? exactServerMatch.stageStatus === 'completed'
-                        ? 'In Cloud: Pre+Post Done'
-                        : 'In Cloud: Pre Only (Post Pending)'
-                      : nameServerMatch
-                        ? `In Cloud: Name registered (${nameServerMatch.participant})`
-                        : 'Not yet in cloud';
-                    return (
-                      <div
-                        key={qItem.id}
-                        className="rounded-lg bg-white/90 dark:bg-[#0D1B3E] border border-amber-200 dark:border-amber-500/30 px-2.5 py-1.5 text-[11px] text-slate-800 dark:text-slate-100 space-y-1 max-w-sm"
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div>
-                            <span className="font-mono-tabular font-bold text-[#6D28D9] dark:text-violet-300">
-                              {code}
-                            </span>{' '}
-                            · <span className="font-semibold">{name || 'Participant'}</span> (
-                            {qItem.kind === 'pre' ? 'Pre-Sim' : 'Post-Sim + Survey'})
+                {cloudRecoveryError && (
+                  <p className="text-[11px] font-semibold text-rose-700 dark:text-rose-300 break-words">
+                    Shared recovery listener notice: {cloudRecoveryError}
+                  </p>
+                )}
+                {mergedRecoveryQueue.length > 0 && (
+                  <div className="flex flex-wrap gap-2">
+                    {mergedRecoveryQueue.map((entry) => {
+                      const qItem = entry.item;
+                      const name =
+                        qItem.kind === 'pre'
+                          ? qItem.payload.demographics.name
+                          : qItem.account.demographics.name;
+                      const section =
+                        qItem.kind === 'pre'
+                          ? qItem.payload.demographics.section
+                          : qItem.account.demographics.section;
+                      const code =
+                        qItem.kind === 'pre'
+                          ? qItem.payload.participant
+                          : qItem.result.participant || qItem.account.participant;
+                      const subId =
+                        qItem.kind === 'pre'
+                          ? qItem.payload.submissionId
+                          : qItem.account.submissionId;
+                      const exactServerMatch = records.find((r) => r.id === subId);
+                      const nameServerMatch = !exactServerMatch
+                        ? records.find(
+                            (r) =>
+                              r.demographics.name.trim().toLowerCase() ===
+                              name.trim().toLowerCase()
+                          )
+                        : undefined;
+                      const serverHint = exactServerMatch
+                        ? exactServerMatch.stageStatus === 'completed'
+                          ? 'In Cloud: Pre+Post Done'
+                          : 'In Cloud: Pre Only (Post Pending)'
+                        : nameServerMatch
+                          ? `In Cloud: Name registered (${nameServerMatch.participant})`
+                          : 'Not yet in cloud';
+                      return (
+                        <div
+                          key={entry.key}
+                          className="rounded-lg bg-white/90 dark:bg-[#0D1B3E] border border-amber-200 dark:border-amber-500/30 px-2.5 py-1.5 text-[11px] text-slate-800 dark:text-slate-100 space-y-1 max-w-sm"
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-1.5">
+                            <div>
+                              <span className="font-mono-tabular font-bold text-[#6D28D9] dark:text-violet-300">
+                                {code}
+                              </span>{' '}
+                              · <span className="font-semibold">{name || 'Participant'}</span> (
+                              {qItem.kind === 'pre' ? 'Pre-Sim' : 'Post-Sim + Survey'})
+                            </div>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1 text-[10px] font-medium text-slate-500 dark:text-slate-300">
+                            {section && <span>{section} ·</span>}
+                            <span>{serverHint}</span>
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1 text-[9.5px] font-semibold">
+                            {entry.hasCloud && (
+                              <span className="rounded bg-violet-100 dark:bg-violet-500/20 px-1.5 py-0.5 text-violet-800 dark:text-violet-200">
+                                Shared · All Admins
+                              </span>
+                            )}
+                            {entry.hasLocal && (
+                              <span className="rounded bg-amber-100 dark:bg-amber-500/20 px-1.5 py-0.5 text-amber-800 dark:text-amber-200">
+                                This Browser
+                              </span>
+                            )}
+                            {entry.cloudRecord?.reportedDeviceLabel && (
+                              <span className="text-slate-400 dark:text-slate-400">
+                                · {entry.cloudRecord.reportedDeviceLabel}
+                              </span>
+                            )}
+                          </div>
+                          {qItem.lastError && (
+                            <span className="block text-[10px] text-rose-700 dark:text-rose-300 break-all">
+                              {qItem.lastError}
+                            </span>
+                          )}
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                            <button
+                              type="button"
+                              disabled={flushingLocalQueue}
+                              onClick={() => void handleAdminRecoverSingleEntry(entry)}
+                              className="rounded border border-emerald-300 dark:border-emerald-500/50 bg-emerald-50 dark:bg-emerald-950/50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 disabled:opacity-60"
+                            >
+                              Force Sync (Admin)
+                            </button>
+                            <button
+                              type="button"
+                              disabled={flushingLocalQueue}
+                              onClick={() => void handleDismissQueueEntry(entry)}
+                              className="rounded border border-slate-300 dark:border-[#2A4078] bg-slate-50 dark:bg-[#162856] px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 disabled:opacity-60"
+                            >
+                              Dismiss
+                            </button>
                           </div>
                         </div>
-                        <div className="text-[10px] font-medium text-slate-500 dark:text-slate-300">
-                          {serverHint}
-                        </div>
-                        {qItem.lastError && (
-                          <span className="block text-[10px] text-rose-700 dark:text-rose-300 break-all">
-                            {qItem.lastError}
-                          </span>
-                        )}
-                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                          <button
-                            type="button"
-                            disabled={flushingLocalQueue}
-                            onClick={() => void handleAdminRecoverSingleItem(qItem)}
-                            className="rounded border border-emerald-300 dark:border-emerald-500/50 bg-emerald-50 dark:bg-emerald-950/50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 disabled:opacity-60"
-                          >
-                            Force Sync (Admin)
-                          </button>
-                          <button
-                            type="button"
-                            disabled={flushingLocalQueue}
-                            onClick={() => handleDismissQueuedItem(qItem.id)}
-                            className="rounded border border-slate-300 dark:border-[#2A4078] bg-slate-50 dark:bg-[#162856] px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 disabled:opacity-60"
-                          >
-                            Dismiss
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
 

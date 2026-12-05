@@ -248,6 +248,175 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "SyncRecoveryItem": {
+      "title": "SyncRecoveryItem",
+      "description": "Shared cloud recovery queue entry mirrored from any participant/proctor browser when a Pre-Simulation or Post-Simulation + Survey write fails or is queued offline, enabling any verified administrator on any device to inspect and Force Sync or dismiss the record. Deletion is forbidden (status transitions to resolved or dismissed).",
+      "type": "object",
+      "properties": {
+        "recoveryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^(pre|post)_[a-zA-Z0-9_\\-]+$",
+          "description": "Deterministic recovery document ID (<kind>_<submissionId>)."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["pre", "post"],
+          "description": "Stage of the queued unsynced submission."
+        },
+        "status": {
+          "type": "string",
+          "enum": ["pending", "resolved", "dismissed"],
+          "description": "Lifecycle status of the recovery entry."
+        },
+        "submissionId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Target submissionId in questSubmissions."
+        },
+        "accountKey": {
+          "type": "string",
+          "minLength": 36,
+          "maxLength": 36,
+          "pattern": "^acc_[a-f0-9]{32}$",
+          "description": "Linked participant account key."
+        },
+        "participant": {
+          "type": "string",
+          "minLength": 6,
+          "maxLength": 12,
+          "pattern": "^[A-Z0-9]+$",
+          "description": "6-character participant code."
+        },
+        "demographics": {
+          "type": "object",
+          "description": "Participant demographic snapshot."
+        },
+        "character": {
+          "type": "string",
+          "enum": ["female", "male"],
+          "description": "Selected 3D character avatar."
+        },
+        "preScorePercent": {
+          "type": "number",
+          "description": "Pre-Simulation percentage score (0-100)."
+        },
+        "preAnsweredCount": {
+          "type": "number",
+          "description": "Number of Pre-Simulation items answered."
+        },
+        "preDurationMs": {
+          "type": "number",
+          "description": "Pre-Simulation duration in milliseconds."
+        },
+        "preAnswers": {
+          "type": "array",
+          "description": "Recorded Pre-Simulation scenario responses."
+        },
+        "durationMs": {
+          "type": "number",
+          "description": "Post-Simulation duration in milliseconds."
+        },
+        "surveyDurationMs": {
+          "type": "number",
+          "description": "Survey Questionnaire duration in milliseconds."
+        },
+        "totalAnswered": {
+          "type": "number",
+          "description": "Total Post-Simulation questionnaire items answered."
+        },
+        "roomOrder": {
+          "type": "array",
+          "description": "Order of visited campus areas."
+        },
+        "answers": {
+          "type": "array",
+          "description": "Recorded Post-Simulation area answers."
+        },
+        "surveyResponses": {
+          "type": "array",
+          "description": "Recorded Survey Likert responses."
+        },
+        "moveTimeMs": {
+          "type": "number",
+          "description": "Active walking duration in milliseconds."
+        },
+        "events": {
+          "type": "array",
+          "description": "Navigation and questionnaire telemetry events."
+        },
+        "samples": {
+          "type": "array",
+          "description": "Downsampled 1Hz spatial trajectory coordinates."
+        },
+        "lastError": {
+          "type": "string",
+          "maxLength": 500,
+          "description": "Most recent archival error message."
+        },
+        "lastAttemptAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds of last sync attempt."
+        },
+        "queuedAtMs": {
+          "type": "number",
+          "description": "Epoch milliseconds when first queued."
+        },
+        "reportedDeviceLabel": {
+          "type": "string",
+          "maxLength": 80,
+          "description": "Concise browser/platform label of reporting device."
+        },
+        "resolvedBy": {
+          "type": "string",
+          "maxLength": 160,
+          "description": "Admin email or auto_sync marker once resolved or dismissed."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server last-updated timestamp."
+        }
+      },
+      "required": [
+        "recoveryId",
+        "kind",
+        "status",
+        "submissionId",
+        "accountKey",
+        "participant",
+        "demographics",
+        "character",
+        "preScorePercent",
+        "preAnsweredCount",
+        "preDurationMs",
+        "preAnswers",
+        "durationMs",
+        "surveyDurationMs",
+        "totalAnswered",
+        "roomOrder",
+        "answers",
+        "surveyResponses",
+        "moveTimeMs",
+        "events",
+        "samples",
+        "lastError",
+        "lastAttemptAtMs",
+        "queuedAtMs",
+        "reportedDeviceLabel",
+        "resolvedBy",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -266,6 +435,10 @@
     "/questSubmissions/{submissionId}": {
       "schema": { "$ref": "#/entities/QuestSubmission" },
       "description": "Persistent archive of Pre-Simulation and Post-Simulation participant sessions."
+    },
+    "/syncRecoveryQueue/{recoveryId}": {
+      "schema": { "$ref": "#/entities/SyncRecoveryItem" },
+      "description": "Cross-device shared queue of unsynced Pre-Sim and Post-Sim + Survey submissions visible to all verified administrators."
     }
   }
 }

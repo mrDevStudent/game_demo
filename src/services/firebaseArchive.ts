@@ -23,6 +23,7 @@ import {
   serverTimestamp,
   setDoc,
   Timestamp,
+  updateDoc,
   where,
   writeBatch,
 } from 'firebase/firestore';
@@ -83,6 +84,7 @@ export const ADMIN_EMAILS: readonly string[] = [
 const COLLECTION_NAME = 'questSubmissions';
 const ACCOUNTS_COLLECTION = 'participantAccounts';
 const APP_CONFIG_COLLECTION = 'appConfig';
+const SYNC_RECOVERY_COLLECTION = 'syncRecoveryQueue';
 const SIMULATION_MODE_DOC_ID = 'simulationMode';
 
 export interface SimulationModeMeta {
@@ -559,6 +561,7 @@ export async function savePreSimulationAccount(preResult: PreSimulationResult): 
 
   try {
     await batch.commit();
+    void markCloudRecoveryResolved(submissionId, 'pre', 'resolved');
   } catch (error) {
     let diagnostic: string | null = null;
     try {
@@ -852,6 +855,7 @@ export async function savePostSimulationForAccount(
 
   try {
     await batch.commit();
+    void markCloudRecoveryResolved(account.submissionId, 'post', 'resolved');
     return account.submissionId;
   } catch (error) {
     let diagnostic: string | null = null;
@@ -923,6 +927,7 @@ export async function adminRecoverQueuedItem(
   adminEmail: string
 ): Promise<AdminRecoveryResult> {
   const cleanEmail = (auth.currentUser?.email || adminEmail).trim().slice(0, 160);
+  const executeRecovery = async (): Promise<AdminRecoveryResult> => {
   if (item.kind === 'pre') {
     const pre = item.payload;
     const subId = pre.submissionId;
@@ -1264,6 +1269,413 @@ export async function adminRecoverQueuedItem(
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, activePath);
   }
+  };
+  const recovered = await executeRecovery();
+  await markCloudRecoveryResolved(recovered.submissionId, recovered.kind, 'resolved', cleanEmail);
+  return recovered;
+}
+
+export interface SyncRecoveryRecord {
+  recoveryId: string;
+  kind: 'pre' | 'post';
+  status: 'pending' | 'resolved' | 'dismissed';
+  submissionId: string;
+  accountKey: string;
+  participant: string;
+  section: string;
+  name: string;
+  lastError: string;
+  lastAttemptAtMs: number;
+  queuedAtMs: number;
+  reportedDeviceLabel: string;
+  resolvedBy: string;
+  createdAtMs: number;
+  updatedAtMs: number;
+  item: PendingSyncItem;
+}
+
+export function getSyncRecoveryDocId(kind: 'pre' | 'post', submissionOrItemId: string): string {
+  const cleanSub =
+    submissionOrItemId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 118) || 'SUB_UNKNOWN';
+  return `${kind}_${cleanSub}`.slice(0, 128);
+}
+
+function getReportingDeviceLabel(): string {
+  if (typeof navigator === 'undefined') return 'Browser';
+  const ua = navigator.userAgent || '';
+  const os = /Android/i.test(ua)
+    ? 'Android'
+    : /iPad|iPhone|iPod/i.test(ua)
+      ? 'iOS'
+      : /Windows/i.test(ua)
+        ? 'Windows'
+        : /Mac/i.test(ua)
+          ? 'Mac'
+          : /Linux/i.test(ua)
+            ? 'Linux'
+            : 'Device';
+  const browser = /Edg\//i.test(ua)
+    ? 'Edge'
+    : /Chrome\//i.test(ua)
+      ? 'Chrome'
+      : /Firefox\//i.test(ua)
+        ? 'Firefox'
+        : /Safari\//i.test(ua)
+          ? 'Safari'
+          : 'Browser';
+  return `${os} · ${browser}`.slice(0, 80);
+}
+
+function sanitizePreAnswersForRecovery(
+  raw: PreSimulationAnswer[] | undefined
+): PreSimulationAnswer[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 20).map((a, idx) => {
+    const itemNum = Number(a?.itemNumber);
+    const rtNum = Number(a?.responseTimeMs);
+    const atNum = Number(a?.answeredAtMs);
+    return {
+      questionId: String(a?.questionId ?? `pre_${idx + 1}`),
+      itemNumber: Number.isFinite(itemNum) ? Math.max(1, Math.round(itemNum)) : idx + 1,
+      areaTitle: String(a?.areaTitle ?? ''),
+      selectedOption: (a?.selectedOption ?? 'A') as PreSimulationAnswer['selectedOption'],
+      selectedText: String(a?.selectedText ?? ''),
+      responseTimeMs: Number.isFinite(rtNum) ? Math.max(0, Math.round(rtNum)) : 0,
+      answeredAtMs: Number.isFinite(atNum) ? Math.max(0, Math.round(atNum)) : 0,
+    };
+  });
+}
+
+function normalizeParticipantCodeForRule(raw: string): string {
+  const clean = (raw || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 12);
+  if (clean.length >= 6) return clean;
+  return clean.padEnd(6, '0');
+}
+
+function clampEpochMs(raw: unknown, fallback: number): number {
+  const num = Number(raw);
+  if (!Number.isFinite(num) || num < 0) return Math.min(9999999999999, Math.max(0, Math.round(fallback)));
+  return Math.min(9999999999999, Math.round(num));
+}
+
+export async function reportPendingSyncItemToCloud(item: PendingSyncItem): Promise<void> {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+  try {
+    const rawSubId =
+      item.kind === 'pre'
+        ? item.payload.submissionId
+        : item.account.submissionId || item.result.submissionId || item.id;
+    const cleanSubId = rawSubId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || 'SUB_UNKNOWN';
+    const recoveryId = getSyncRecoveryDocId(item.kind, cleanSubId);
+    const ref = doc(db, SYNC_RECOVERY_COLLECTION, recoveryId);
+
+    const lastError = (item.lastError ?? '').trim().slice(0, 500);
+    const lastAttemptAtMs = clampEpochMs(item.lastAttemptAtMs, Date.now());
+    const reportedDeviceLabel = getReportingDeviceLabel();
+
+    try {
+      await updateDoc(ref, {
+        lastError,
+        lastAttemptAtMs,
+        reportedDeviceLabel,
+        updatedAt: serverTimestamp(),
+      });
+      return;
+    } catch (updateErr) {
+      const msg = updateErr instanceof Error ? updateErr.message : String(updateErr);
+      const code = (updateErr as { code?: string })?.code ?? '';
+      const isMissing =
+        code === 'not-found' ||
+        msg.toLowerCase().includes('no document to update') ||
+        msg.toLowerCase().includes('not-found');
+      if (!isMissing) {
+        // Likely already resolved/dismissed or network transient
+        return;
+      }
+    }
+
+    const demoRaw = item.kind === 'pre' ? item.payload.demographics : item.account.demographics;
+    const demographicsPayload = buildDemographicsPayload(demoRaw);
+    const rawAccountKey = item.kind === 'pre' ? item.payload.accountKey : item.account.accountKey;
+    const accountKey = /^acc_[a-f0-9]{32}$/.test(rawAccountKey)
+      ? rawAccountKey
+      : await computeParticipantAccountKey(demographicsPayload.name || cleanSubId);
+
+    const participant = normalizeParticipantCodeForRule(
+      item.kind === 'pre'
+        ? item.payload.participant
+        : item.result.participant || item.account.participant
+    );
+    const character: AvatarGender =
+      (item.kind === 'pre' ? item.payload.character : item.result.character) === 'male'
+        ? 'male'
+        : 'female';
+
+    const preScorePercent = Math.min(
+      100,
+      Math.max(
+        0,
+        Math.round(
+          Number(
+            item.kind === 'pre'
+              ? item.payload.preScorePercent
+              : item.account.preScorePercent ?? item.result.preScorePercentOverride ?? 0
+          ) || 0
+        )
+      )
+    );
+    const preAnsweredCount = Math.min(
+      20,
+      Math.max(
+        0,
+        Math.round(
+          Number(
+            item.kind === 'pre'
+              ? item.payload.preAnswers.length
+              : item.account.preAnsweredCount ?? item.result.preAnsweredCountOverride ?? 20
+          ) || 0
+        )
+      )
+    );
+    const preDurationMs = Math.min(
+      7200000,
+      Math.max(
+        0,
+        Math.round(
+          Number(
+            item.kind === 'pre'
+              ? item.payload.preDurationMs
+              : item.account.preDurationMs ?? item.result.preDurationMs ?? 0
+          ) || 0
+        )
+      )
+    );
+    const preAnswers = sanitizePreAnswersForRecovery(
+      item.kind === 'pre' ? item.payload.preAnswers : item.result.preAnswers
+    );
+
+    const cleanAnswers = item.kind === 'post' ? sanitizePostAnswers(item.result.answers) : [];
+    const cleanRoomOrder =
+      item.kind === 'post' ? sanitizeRoomOrder(item.result.roomOrder, cleanAnswers) : [];
+    const cleanSurveyResponses =
+      item.kind === 'post' ? sanitizeSurveyResponses(item.result.surveyResponses) : [];
+    const cleanEvents = item.kind === 'post' ? sanitizeEvents(item.result.events) : [];
+    const cleanSamples = item.kind === 'post' ? downsampleSpatialSamples(item.result.samples) : [];
+    const durationMs =
+      item.kind === 'post'
+        ? Math.min(7200000, Math.max(0, Math.round(Number(item.result.durationMs) || 0)))
+        : 0;
+    const surveyDurationMs =
+      item.kind === 'post'
+        ? Math.min(7200000, Math.max(0, Math.round(Number(item.result.surveyDurationMs) || 0)))
+        : 0;
+    const moveTimeMs =
+      item.kind === 'post'
+        ? Math.min(7200000, Math.max(0, Math.round(Number(item.result.moveTimeMs) || 0)))
+        : 0;
+    const queuedAtMs = clampEpochMs(item.createdAtMs, Date.now());
+
+    await setDoc(ref, {
+      recoveryId,
+      kind: item.kind,
+      status: 'pending',
+      submissionId: cleanSubId,
+      accountKey,
+      participant,
+      demographics: demographicsPayload,
+      character,
+      preScorePercent,
+      preAnsweredCount,
+      preDurationMs,
+      preAnswers,
+      durationMs,
+      surveyDurationMs,
+      totalAnswered: cleanAnswers.length,
+      roomOrder: cleanRoomOrder,
+      answers: cleanAnswers,
+      surveyResponses: cleanSurveyResponses,
+      moveTimeMs,
+      events: cleanEvents,
+      samples: cleanSamples,
+      lastError,
+      lastAttemptAtMs,
+      queuedAtMs,
+      reportedDeviceLabel,
+      resolvedBy: '',
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Best-effort cloud recovery mirror; never disrupt participant UX
+  }
+}
+
+export async function markCloudRecoveryResolved(
+  submissionOrItemId: string,
+  kind: 'pre' | 'post',
+  status: 'resolved' | 'dismissed',
+  adminEmail?: string
+): Promise<void> {
+  if (!submissionOrItemId) return;
+  try {
+    const recoveryId = getSyncRecoveryDocId(kind, submissionOrItemId);
+    const resolvedBy = adminEmail
+      ? (auth.currentUser?.email || adminEmail).trim().slice(0, 160)
+      : 'auto_sync';
+    await updateDoc(doc(db, SYNC_RECOVERY_COLLECTION, recoveryId), {
+      status,
+      resolvedBy,
+      updatedAt: serverTimestamp(),
+    });
+  } catch {
+    // Ignore if recovery doc does not exist or rules disallow client resolve before completion
+  }
+}
+
+export function subscribeSyncRecoveryQueue(
+  onItems: (items: SyncRecoveryRecord[]) => void,
+  onError?: (err: Error) => void
+): () => void {
+  const q = query(
+    collection(db, SYNC_RECOVERY_COLLECTION),
+    where('status', '==', 'pending'),
+    limit(200)
+  );
+  return onSnapshot(
+    q,
+    (snapshot) => {
+      const list: SyncRecoveryRecord[] = snapshot.docs.map((d) => {
+        const data = d.data();
+        const kind: 'pre' | 'post' = data.kind === 'pre' ? 'pre' : 'post';
+        const submissionId = String(data.submissionId ?? d.id);
+        const accountKey = String(data.accountKey ?? '');
+        const participant = String(data.participant ?? '');
+        const demo = (data.demographics ?? {}) as Record<string, unknown>;
+        const demographics = {
+          name: String(demo.name ?? ''),
+          age: Number(demo.age ?? 18),
+          gender: normalizeGender(demo.gender),
+          genderOther: String(demo.genderOther ?? ''),
+          section: String(demo.section ?? ''),
+          consented: Boolean(demo.consented),
+          consentTimestamp: String(demo.consentTimestamp ?? ''),
+        };
+        const character: AvatarGender = data.character === 'male' ? 'male' : 'female';
+        const preScorePercent = Number(data.preScorePercent ?? 0);
+        const preAnsweredCount = Number(data.preAnsweredCount ?? 20);
+        const preDurationMs = Number(data.preDurationMs ?? 0);
+        const preAnswers = (
+          Array.isArray(data.preAnswers) ? data.preAnswers : []
+        ) as PreSimulationAnswer[];
+        const queuedAtMs = Number(data.queuedAtMs ?? toMillis(data.createdAt));
+        const lastAttemptAtMs = Number(data.lastAttemptAtMs ?? queuedAtMs);
+        const lastError = String(data.lastError ?? '');
+
+        const item: PendingSyncItem =
+          kind === 'pre'
+            ? {
+                id: submissionId,
+                kind: 'pre',
+                createdAtMs: queuedAtMs,
+                lastError: lastError || undefined,
+                lastAttemptAtMs,
+                payload: {
+                  accountKey,
+                  submissionId,
+                  participant,
+                  demographics,
+                  character,
+                  preDurationMs,
+                  preAnswers,
+                  preScorePercent,
+                },
+              }
+            : {
+                id: submissionId,
+                kind: 'post',
+                createdAtMs: queuedAtMs,
+                lastError: lastError || undefined,
+                lastAttemptAtMs,
+                account: {
+                  accountKey,
+                  participant,
+                  submissionId,
+                  demographics,
+                  character,
+                  preScorePercent,
+                  preAnsweredCount,
+                  preDurationMs,
+                  postCompleted: false,
+                  archiveStatus: 'active',
+                },
+                result: {
+                  accountKey,
+                  submissionId,
+                  stageStatus: 'completed',
+                  participant,
+                  demographics,
+                  character,
+                  durationMs: Number(data.durationMs ?? 0),
+                  preDurationMs,
+                  surveyDurationMs: Number(data.surveyDurationMs ?? 0),
+                  preScorePercentOverride: preScorePercent,
+                  preAnsweredCountOverride: preAnsweredCount,
+                  totalAnswered: Number(data.totalAnswered ?? 0),
+                  roomOrder: (Array.isArray(data.roomOrder) ? data.roomOrder : []) as RoomId[],
+                  preAnswers,
+                  answers: (
+                    Array.isArray(data.answers) ? data.answers : []
+                  ) as QuestionnaireAnswer[],
+                  surveyResponses: (
+                    Array.isArray(data.surveyResponses) ? data.surveyResponses : []
+                  ) as Part4SurveyAnswer[],
+                  moveTimeMs: Number(data.moveTimeMs ?? 0),
+                  events: (Array.isArray(data.events) ? data.events : []) as TelemetryEvent[],
+                  samples: (Array.isArray(data.samples) ? data.samples : []).map((s) => {
+                    const pt = s as Partial<SpatialSample>;
+                    return [Number(pt?.t ?? 0), Number(pt?.x ?? 0), Number(pt?.z ?? 0)] as [
+                      number,
+                      number,
+                      number,
+                    ];
+                  }),
+                },
+              };
+
+        return {
+          recoveryId: d.id,
+          kind,
+          status:
+            data.status === 'resolved' || data.status === 'dismissed'
+              ? data.status
+              : 'pending',
+          submissionId,
+          accountKey,
+          participant,
+          section: demographics.section,
+          name: demographics.name,
+          lastError,
+          lastAttemptAtMs,
+          queuedAtMs,
+          reportedDeviceLabel: String(data.reportedDeviceLabel ?? ''),
+          resolvedBy: String(data.resolvedBy ?? ''),
+          createdAtMs: toMillis(data.createdAt),
+          updatedAtMs: toMillis(data.updatedAt),
+          item,
+        };
+      });
+      list.sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+      onItems(list);
+    },
+    (error) => {
+      if (!onError) return;
+      try {
+        handleFirestoreError(error, OperationType.LIST, SYNC_RECOVERY_COLLECTION);
+      } catch (wrapped) {
+        onError(wrapped instanceof Error ? wrapped : new Error(String(wrapped)));
+      }
+    }
+  );
 }
 
 export function subscribeArchiveRecords(
