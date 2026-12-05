@@ -37,6 +37,7 @@ import { calculateAreaFeedbackResults } from '../data/areaFeedback';
 import { AreaFeedbackCard } from './AreaFeedbackCard';
 import {
   adminRecoverQueuedItem,
+  AdminRecoveryResult,
   checkIsAdminUser,
   setActiveSimulationStage,
   setLockedSectionsConfig,
@@ -143,6 +144,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [localQueueItems, setLocalQueueItems] = useState<PendingSyncItem[]>([]);
   const [flushingLocalQueue, setFlushingLocalQueue] = useState(false);
   const [localQueueStatus, setLocalQueueStatus] = useState<string | null>(null);
+  const [recentSyncedItems, setRecentSyncedItems] = useState<AdminRecoveryResult[]>([]);
 
   // Editable form state
   const [draftName, setDraftName] = useState('');
@@ -546,17 +548,60 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return raw;
   };
 
+  const describeQueueItem = (qItem: PendingSyncItem): AdminRecoveryResult => ({
+    outcome: 'synced',
+    submissionId:
+      qItem.kind === 'pre'
+        ? qItem.payload.submissionId
+        : qItem.account.submissionId,
+    participant:
+      qItem.kind === 'pre'
+        ? qItem.payload.participant
+        : qItem.result.participant || qItem.account.participant,
+    name:
+      qItem.kind === 'pre'
+        ? qItem.payload.demographics.name
+        : qItem.account.demographics.name,
+    kind: qItem.kind,
+  });
+
+  const appendSyncedResults = (results: AdminRecoveryResult[]) => {
+    if (results.length === 0) return;
+    setRecentSyncedItems((prev) => {
+      const seen = new Set(prev.map((r) => `${r.submissionId}:${r.kind}`));
+      const additions = results.filter((r) => !seen.has(`${r.submissionId}:${r.kind}`));
+      return [...additions, ...prev].slice(0, 12);
+    });
+  };
+
+  const handleViewSyncedInArchive = (submissionId: string) => {
+    setSearchQuery('');
+    setStatusFilter('all');
+    setStageFilter('all');
+    setSectionFilter('all');
+    setSelectedId(submissionId);
+  };
+
   const handleAdminFlushQueue = async () => {
     if (flushingLocalQueue) return;
     setFlushingLocalQueue(true);
     setLocalQueueStatus(null);
     try {
+      const initialItems = loadPendingSyncQueue();
       let syncedTotal = 0;
       let latestErr: string | null = null;
+      const newlySynced: AdminRecoveryResult[] = [];
+
       if (onFlushPendingSync) {
         const res = await onFlushPendingSync();
         syncedTotal += res.syncedCount;
         latestErr = res.lastError;
+        const afterStandardFlushIds = new Set(loadPendingSyncQueue().map((x) => x.id));
+        for (const item of initialItems) {
+          if (!afterStandardFlushIds.has(item.id)) {
+            newlySynced.push(describeQueueItem(item));
+          }
+        }
       }
 
       const stillQueued = loadPendingSyncQueue();
@@ -564,8 +609,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         let adminRecovered = 0;
         for (const item of stillQueued) {
           try {
-            await adminRecoverQueuedItem(item, authUser.email);
+            const recovered = await adminRecoverQueuedItem(item, authUser.email);
             removePendingSyncItem(item.id);
+            newlySynced.push(recovered);
             adminRecovered += 1;
           } catch (err) {
             const msg = extractReadableError(err);
@@ -576,13 +622,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         syncedTotal += adminRecovered;
       }
 
+      appendSyncedResults(newlySynced);
+      if (newlySynced.length === 1) {
+        handleViewSyncedInArchive(newlySynced[0].submissionId);
+      }
+
       const remaining = loadPendingSyncQueue();
       setLocalQueueItems(remaining);
       onPendingQueueChanged?.();
       if (remaining.length === 0) {
         setLocalQueueStatus(
           syncedTotal > 0
-            ? `Synced ${syncedTotal} queued submission${syncedTotal > 1 ? 's' : ''} to cloud.`
+            ? `Saved ${syncedTotal} queued submission${syncedTotal > 1 ? 's' : ''} to Cloud Archive.`
             : 'Local sync queue is now empty.'
         );
       } else {
@@ -600,14 +651,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setFlushingLocalQueue(true);
     setLocalQueueStatus(null);
     try {
-      const outcome = await adminRecoverQueuedItem(item, authUser.email);
+      const recovered = await adminRecoverQueuedItem(item, authUser.email);
       removePendingSyncItem(item.id);
       setLocalQueueItems(loadPendingSyncQueue());
       onPendingQueueChanged?.();
+      appendSyncedResults([recovered]);
+      handleViewSyncedInArchive(recovered.submissionId);
       setLocalQueueStatus(
-        outcome === 'already_saved'
-          ? 'Confirmed already saved in cloud archive and cleared from local queue.'
-          : 'Recovered and saved submission to cloud archive.'
+        recovered.outcome === 'already_saved'
+          ? `Confirmed ${recovered.participant} · ${recovered.name} is saved in Cloud Archive.`
+          : `Saved ${recovered.participant} · ${recovered.name} to Cloud Archive.`
       );
     } catch (err) {
       const msg = extractReadableError(err);
@@ -972,6 +1025,51 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               )}
             </div>
+
+            {recentSyncedItems.length > 0 && (
+              <div className="border-b border-emerald-200 dark:border-emerald-500/40 bg-emerald-50/90 dark:bg-emerald-950/35 px-4 sm:px-5 py-2.5 shrink-0 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-emerald-900 dark:text-emerald-200">
+                    <Check className="w-4 h-4 shrink-0" />
+                    <span>
+                      Saved to Cloud Archive ({recentSyncedItems.length} record
+                      {recentSyncedItems.length > 1 ? 's' : ''} moved out of local queue)
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRecentSyncedItems([])}
+                    aria-label="Hide saved confirmation"
+                    className="rounded-lg border border-emerald-300 dark:border-emerald-500/40 bg-white dark:bg-[#162856] px-2 py-0.5 text-[10.5px] font-semibold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100/70"
+                  >
+                    Hide Notice
+                  </button>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  {recentSyncedItems.map((synced) => (
+                    <div
+                      key={`${synced.submissionId}:${synced.kind}`}
+                      className="inline-flex items-center gap-2 rounded-lg bg-white dark:bg-[#0D1B3E] border border-emerald-200 dark:border-emerald-500/35 px-2.5 py-1 text-[11px] text-slate-800 dark:text-slate-100"
+                    >
+                      <span className="font-mono-tabular font-bold text-emerald-700 dark:text-emerald-300">
+                        {synced.participant}
+                      </span>
+                      <span className="font-semibold">{synced.name}</span>
+                      <span className="text-[10px] text-slate-500 dark:text-slate-300">
+                        ({synced.kind === 'pre' ? 'Pre-Sim' : 'Post-Sim + Survey'})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => handleViewSyncedInArchive(synced.submissionId)}
+                        className="rounded bg-emerald-600 hover:bg-emerald-700 px-2 py-0.5 text-[10px] font-semibold text-white transition-colors"
+                      >
+                        View Record
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {localQueueItems.length > 0 && (
               <div className="border-b border-amber-200 dark:border-amber-500/40 bg-amber-50/90 dark:bg-amber-950/40 px-4 sm:px-5 py-2.5 shrink-0 space-y-2">

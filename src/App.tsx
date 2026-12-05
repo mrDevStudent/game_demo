@@ -1164,16 +1164,13 @@ export default function App() {
           .filter((item) => item.kind === 'pre')
           .map((item) => item.payload.accountKey)
       );
-      const pendingPostKeys = new Set(
-        pendingQueue
-          .filter((item) => item.kind === 'post')
-          .map((item) => item.account.accountKey)
-      );
-      const pendingLocalAccounts = cachedActive
-        .filter((acc) => pendingPreKeys.has(acc.accountKey) || pendingPostKeys.has(acc.accountKey))
-        .map((acc) =>
-          pendingPostKeys.has(acc.accountKey) ? { ...acc, postCompleted: true } : acc
-        );
+      const pendingPostAccounts = pendingQueue
+        .filter((item): item is Extract<typeof item, { kind: 'post' }> => item.kind === 'post')
+        .map((item) => ({ ...item.account, postCompleted: true }));
+      const pendingLocalAccounts = [
+        ...cachedActive.filter((acc) => pendingPreKeys.has(acc.accountKey)),
+        ...pendingPostAccounts,
+      ];
       const merged = mergeAccounts(pendingLocalAccounts, remoteActive);
       replaceCachedAccounts(merged);
       return merged;

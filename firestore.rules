@@ -323,7 +323,7 @@ service cloud.firestore {
           (
             isAdmin()
             && (incoming().stageStatus == 'pre_completed' || incoming().stageStatus == 'completed')
-            && incoming().editedBy == request.auth.token.email
+            && incoming().editedBy.lower() == request.auth.token.email.lower()
           )
         );
 
@@ -334,15 +334,13 @@ service cloud.firestore {
             isAdmin()
             && isValidArchiveStatusUpdate(incoming())
             && incoming().diff(existing()).affectedKeys().hasOnly(['archiveStatus', 'editedBy', 'updatedAt'])
-            && incoming().editedBy == request.auth.token.email
+            && incoming().editedBy.lower() == request.auth.token.email.lower()
             && incoming().updatedAt == request.time
           )
           ||
           (
             isValidSubmissionPayload(incoming())
             && incoming().participant == existing().participant
-            && (!('accountKey' in existing()) || ('accountKey' in incoming() && incoming().accountKey == existing().accountKey))
-            && (!('preDurationMs' in existing()) || ('preDurationMs' in incoming() && incoming().preDurationMs == existing().preDurationMs))
             && incoming().createdAt == existing().createdAt
             && incoming().updatedAt == request.time
             && (
@@ -353,6 +351,9 @@ service cloud.firestore {
                 && ('stageStatus' in incoming())
                 && incoming().stageStatus == 'completed'
                 && ('accountKey' in existing())
+                && ('accountKey' in incoming())
+                && incoming().accountKey == existing().accountKey
+                && (!('preDurationMs' in existing()) || ('preDurationMs' in incoming() && incoming().preDurationMs == existing().preDurationMs))
                 && incoming().diff(existing()).affectedKeys().hasOnly([
                   'stageStatus',
                   'character',
@@ -386,6 +387,8 @@ service cloud.firestore {
               // Admin-only archive & correction update
               (
                 isAdmin()
+                && (!('accountKey' in existing()) || ('accountKey' in incoming() && incoming().accountKey == existing().accountKey))
+                && (!('preDurationMs' in existing()) || ('preDurationMs' in incoming() && incoming().preDurationMs == existing().preDurationMs))
                 && incoming().diff(existing()).affectedKeys().hasOnly([
                   'demographics',
                   'character',
@@ -409,19 +412,24 @@ service cloud.firestore {
                 && incoming().moveTimeMs == existing().moveTimeMs
                 && incoming().events == existing().events
                 && incoming().samples == existing().samples
-                && incoming().editedBy == request.auth.token.email
+                && incoming().editedBy.lower() == request.auth.token.email.lower()
               )
               ||
               // Admin-only recovery completion update for queued Post-Sim + Survey submissions
               (
                 isAdmin()
+                && (!('accountKey' in existing()) || ('accountKey' in incoming() && incoming().accountKey == existing().accountKey))
                 && incoming().diff(existing()).affectedKeys().hasOnly([
+                  'accountKey',
                   'stageStatus',
                   'character',
+                  'demographics',
                   'durationMs',
+                  'preDurationMs',
                   'surveyDurationMs',
                   'totalAnswered',
                   'roomOrder',
+                  'preAnswers',
                   'answers',
                   'surveyResponses',
                   'moveTimeMs',
@@ -433,7 +441,7 @@ service cloud.firestore {
                   'updatedAt'
                 ])
                 && incoming().stageStatus == 'completed'
-                && incoming().editedBy == request.auth.token.email
+                && incoming().editedBy.lower() == request.auth.token.email.lower()
               )
             )
           )

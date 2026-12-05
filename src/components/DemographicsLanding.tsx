@@ -885,7 +885,7 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
 
                 {foundAccount.postCompleted ? (
                   <div className="rounded-xl bg-amber-50 dark:bg-amber-950/45 border border-transparent dark:border-amber-500/30 px-3.5 py-2.5 text-xs font-medium text-amber-900 dark:text-amber-100">
-                    Post-Simulation has already been completed for this account. Each participant may complete each stage once.
+                    Post-Simulation has already been completed (or is saved in this browser&apos;s Local Device Sync Queue). If Admin still shows Pre Only, open Admin → Local Device Sync Queue and tap Force Sync (Admin).
                   </div>
                 ) : (
                   <button

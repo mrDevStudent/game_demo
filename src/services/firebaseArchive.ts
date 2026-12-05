@@ -384,23 +384,26 @@ export async function computeParticipantAccountKey(name: string): Promise<string
 }
 
 function downsampleSpatialSamples(raw: [number, number, number][]): SpatialSample[] {
+  if (!Array.isArray(raw)) return [];
   const maxItems = 1400;
+  const toSample = (entry: [number, number, number]): SpatialSample => {
+    const [t, x, z] = Array.isArray(entry) ? entry : [0, 0, 0];
+    const tNum = Number(t);
+    const xNum = Number(x);
+    const zNum = Number(z);
+    return {
+      t: Number.isFinite(tNum) ? Math.max(0, Math.round(tNum)) : 0,
+      x: Number.isFinite(xNum) ? +xNum.toFixed(2) : 0,
+      z: Number.isFinite(zNum) ? +zNum.toFixed(2) : 0,
+    };
+  };
   if (raw.length <= maxItems) {
-    return raw.map(([t, x, z]) => ({
-      t: Math.max(0, Math.round(t)),
-      x: +Number(x).toFixed(2),
-      z: +Number(z).toFixed(2),
-    }));
+    return raw.map(toSample);
   }
   const stride = Math.ceil(raw.length / maxItems);
   const out: SpatialSample[] = [];
   for (let i = 0; i < raw.length; i += stride) {
-    const [t, x, z] = raw[i];
-    out.push({
-      t: Math.max(0, Math.round(t)),
-      x: +Number(x).toFixed(2),
-      z: +Number(z).toFixed(2),
-    });
+    out.push(toSample(raw[i]));
   }
   return out;
 }
@@ -580,21 +583,226 @@ export async function savePreSimulationAccount(preResult: PreSimulationResult): 
 }
 
 function sanitizeEvents(raw: TelemetryEvent[]): TelemetryEvent[] {
+  if (!Array.isArray(raw)) return [];
   return raw.slice(0, 500).map((ev) => {
+    const tNum = Number(ev?.t);
     const clean: TelemetryEvent = {
-      t: Number.isFinite(ev.t) ? Math.max(0, Math.round(ev.t)) : 0,
-      type: String(ev.type ?? 'event'),
+      t: Number.isFinite(tNum) ? Math.max(0, Math.round(tNum)) : 0,
+      type: String(ev?.type ?? 'event'),
     };
-    if (ev.roomId !== undefined) clean.roomId = ev.roomId;
-    if (ev.questionId !== undefined) clean.questionId = ev.questionId;
-    if (ev.selectedOption !== undefined) clean.selectedOption = ev.selectedOption;
-    if (ev.character !== undefined) clean.character = ev.character;
-    if (ev.gender !== undefined) clean.gender = ev.gender;
-    if (typeof ev.section === 'string' && ev.section.trim().length > 0) {
+    if (ev?.roomId !== undefined) clean.roomId = ev.roomId;
+    if (ev?.questionId !== undefined) clean.questionId = ev.questionId;
+    if (ev?.selectedOption !== undefined) clean.selectedOption = ev.selectedOption;
+    if (ev?.character !== undefined) clean.character = ev.character;
+    if (ev?.gender !== undefined) clean.gender = ev.gender;
+    if (typeof ev?.section === 'string' && ev.section.trim().length > 0) {
       clean.section = ev.section.trim().slice(0, 60);
     }
     return clean;
   });
+}
+
+function sanitizeRoomOrder(
+  rawOrder: RoomId[] | undefined,
+  answers: QuestionnaireAnswer[]
+): RoomId[] {
+  const fromRaw = Array.isArray(rawOrder)
+    ? rawOrder.filter((r): r is RoomId => typeof r === 'string' && r.trim().length > 0)
+    : [];
+  const base =
+    fromRaw.length > 0
+      ? fromRaw
+      : Array.from(
+          new Set(
+            (Array.isArray(answers) ? answers : [])
+              .map((a) => a?.roomId)
+              .filter((r): r is RoomId => typeof r === 'string' && r.trim().length > 0)
+          )
+        );
+  return base.slice(0, 4);
+}
+
+function sanitizePostAnswers(raw: QuestionnaireAnswer[]): QuestionnaireAnswer[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 20).map((a, idx) => {
+    const patientIndexNum = Number(a?.patientIndex);
+    const responseTimeNum = Number(a?.responseTimeMs);
+    const answeredAtNum = Number(a?.answeredAtMs);
+    return {
+      questionId: String(a?.questionId ?? `q_${idx + 1}`),
+      roomId: (a?.roomId ?? 'classroom') as RoomId,
+      roomName: String(a?.roomName ?? ''),
+      patientIndex: Number.isFinite(patientIndexNum) ? Math.max(0, Math.round(patientIndexNum)) : idx,
+      patientName: String(a?.patientName ?? ''),
+      selectedOption: (a?.selectedOption ?? 'A') as QuestionnaireAnswer['selectedOption'],
+      selectedText: String(a?.selectedText ?? ''),
+      responseTimeMs: Number.isFinite(responseTimeNum) ? Math.max(0, Math.round(responseTimeNum)) : 0,
+      answeredAtMs: Number.isFinite(answeredAtNum) ? Math.max(0, Math.round(answeredAtNum)) : 0,
+    };
+  });
+}
+
+function sanitizeSurveyResponses(raw: Part4SurveyAnswer[] | undefined): Part4SurveyAnswer[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.slice(0, 20).map((s, idx) => {
+    const itemNum = Number(s?.itemNumber);
+    const ratingNum = Number(s?.rating);
+    const safeRating = (
+      Number.isFinite(ratingNum) ? Math.min(5, Math.max(1, Math.round(ratingNum))) : 3
+    ) as Part4SurveyAnswer['rating'];
+    return {
+      questionId: String(s?.questionId ?? `part4_${idx + 1}`),
+      itemNumber: Number.isFinite(itemNum) ? Math.max(1, Math.round(itemNum)) : idx + 1,
+      sectionId: (s?.sectionId ?? 'CE') as Part4SurveyAnswer['sectionId'],
+      sectionTitle: String(s?.sectionTitle ?? ''),
+      rating: safeRating,
+      ratingLabel: String(s?.ratingLabel ?? ''),
+    };
+  });
+}
+
+function buildDemographicsPayload(demo: {
+  name: string;
+  age: number;
+  gender: GenderOption;
+  genderOther?: string;
+  section: string;
+  consentTimestamp?: string;
+}) {
+  const gender = normalizeGender(demo.gender);
+  const genderOther =
+    gender === 'other' ? (demo.genderOther || 'Unspecified').trim().slice(0, 60) : '';
+  const ts = (demo.consentTimestamp || '').trim();
+  return {
+    name: (demo.name || '').trim().slice(0, 80) || 'Unnamed',
+    age: Math.min(99, Math.max(7, Math.round(Number(demo.age) || 18))),
+    gender,
+    genderOther,
+    section: (demo.section || 'Unspecified').trim().slice(0, 60) || 'Unspecified',
+    consented: true,
+    consentTimestamp: (ts.length >= 10 ? ts : new Date().toISOString()).slice(0, 40),
+  };
+}
+
+function inspectDemographicsIssue(d: unknown): string | null {
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return 'demographics is missing or invalid';
+  const obj = d as Record<string, unknown>;
+  const allowed = new Set([
+    'name',
+    'age',
+    'gender',
+    'genderOther',
+    'section',
+    'consented',
+    'consentTimestamp',
+  ]);
+  for (const k of Object.keys(obj)) {
+    if (!allowed.has(k)) return `unexpected demographics field "${k}"`;
+  }
+  if (typeof obj.name !== 'string' || obj.name.length < 1 || obj.name.length > 80) {
+    return 'demographics.name invalid';
+  }
+  if (typeof obj.age !== 'number' || obj.age < 7 || obj.age > 99) {
+    return `demographics.age invalid (${String(obj.age)})`;
+  }
+  if (obj.gender !== 'female' && obj.gender !== 'male' && obj.gender !== 'other') {
+    return `demographics.gender invalid (${String(obj.gender)})`;
+  }
+  if (
+    obj.gender === 'other' &&
+    (typeof obj.genderOther !== 'string' || obj.genderOther.length < 1 || obj.genderOther.length > 60)
+  ) {
+    return 'demographics.genderOther invalid for other gender';
+  }
+  if (typeof obj.section !== 'string' || obj.section.length < 1 || obj.section.length > 60) {
+    return 'demographics.section invalid';
+  }
+  if (obj.consented !== true) return 'demographics.consented is not true';
+  if (
+    typeof obj.consentTimestamp !== 'string' ||
+    obj.consentTimestamp.length < 10 ||
+    obj.consentTimestamp.length > 40
+  ) {
+    return `demographics.consentTimestamp invalid (${String(obj.consentTimestamp)})`;
+  }
+  return null;
+}
+
+const ALLOWED_SUBMISSION_KEYS = new Set([
+  'accountKey',
+  'stageStatus',
+  'participant',
+  'demographics',
+  'character',
+  'durationMs',
+  'preDurationMs',
+  'surveyDurationMs',
+  'totalAnswered',
+  'roomOrder',
+  'preAnswers',
+  'answers',
+  'surveyResponses',
+  'distance',
+  'moveTimeMs',
+  'events',
+  'samples',
+  'archiveStatus',
+  'adminNotes',
+  'editedBy',
+  'createdAt',
+  'updatedAt',
+]);
+
+function inspectExistingSubmissionIssues(
+  s: Record<string, unknown>,
+  account: ParticipantAccount,
+  checkStage2Fields: boolean
+): string | null {
+  const extraKeys = Object.keys(s).filter((k) => !ALLOWED_SUBMISSION_KEYS.has(k));
+  if (extraKeys.length > 0) {
+    return `Submission has disallowed legacy field(s): ${extraKeys.join(', ')}.`;
+  }
+  if (!(s.createdAt instanceof Timestamp)) {
+    return 'Submission is missing valid server createdAt timestamp.';
+  }
+  if (typeof s.participant !== 'string' || s.participant !== account.participant) {
+    return `Submission participant code (${String(s.participant ?? 'none')}) does not match ${account.participant}.`;
+  }
+  if (s.accountKey !== account.accountKey) {
+    return `Submission accountKey (${String(s.accountKey ?? 'none')}) does not match ${account.accountKey}.`;
+  }
+  if (s.stageStatus === 'completed') {
+    return `Submission (${account.submissionId}) is already marked completed on server.`;
+  }
+  if (checkStage2Fields && s.stageStatus !== 'pre_completed') {
+    return `Submission stageStatus is "${String(s.stageStatus ?? 'missing')}" instead of "pre_completed". Use Force Sync (Admin) to recover.`;
+  }
+  if (s.archiveStatus === 'archived') {
+    return `Submission (${account.submissionId}) is archived on server.`;
+  }
+  if (s.archiveStatus !== 'active') {
+    return `Submission archiveStatus is "${String(s.archiveStatus ?? 'missing')}".`;
+  }
+  if (typeof s.adminNotes !== 'string') {
+    return 'Submission is missing adminNotes string.';
+  }
+  if (typeof s.editedBy !== 'string') {
+    return 'Submission is missing editedBy string.';
+  }
+  const demoIssue = inspectDemographicsIssue(s.demographics);
+  if (demoIssue) {
+    return `Submission ${demoIssue}.`;
+  }
+  if (
+    s.preDurationMs !== undefined &&
+    (typeof s.preDurationMs !== 'number' || s.preDurationMs < 0 || s.preDurationMs > 7200000)
+  ) {
+    return `Submission preDurationMs out of range (${String(s.preDurationMs)}).`;
+  }
+  if (s.preAnswers !== undefined && (!Array.isArray(s.preAnswers) || s.preAnswers.length > 20)) {
+    return `Submission preAnswers invalid (${Array.isArray(s.preAnswers) ? s.preAnswers.length : typeof s.preAnswers}).`;
+  }
+  return null;
 }
 
 export async function savePostSimulationForAccount(
@@ -603,22 +811,21 @@ export async function savePostSimulationForAccount(
 ): Promise<string> {
   const path = `${COLLECTION_NAME}/${account.submissionId}`;
   const avatar: AvatarGender = result.character === 'male' ? 'male' : 'female';
-  const safeDuration = Number.isFinite(result.durationMs)
-    ? Math.min(7200000, Math.max(0, Math.round(result.durationMs)))
+  const safeDuration = Number.isFinite(Number(result.durationMs))
+    ? Math.min(7200000, Math.max(0, Math.round(Number(result.durationMs))))
     : 0;
-  const safeMoveTime = Number.isFinite(result.moveTimeMs)
-    ? Math.min(7200000, Math.max(0, Math.round(result.moveTimeMs)))
+  const safeMoveTime = Number.isFinite(Number(result.moveTimeMs))
+    ? Math.min(7200000, Math.max(0, Math.round(Number(result.moveTimeMs))))
     : 0;
-  const rawSurveyDuration = result.surveyDurationMs ?? 0;
+  const rawSurveyDuration = Number(result.surveyDurationMs ?? 0);
   const cleanSurveyDuration = Number.isFinite(rawSurveyDuration)
     ? Math.min(7200000, Math.max(0, Math.round(rawSurveyDuration)))
     : 0;
-  const cleanRoomOrder = (
-    result.roomOrder.length > 0
-      ? result.roomOrder
-      : Array.from(new Set(result.answers.map((a) => a.roomId)))
-  ).slice(0, 4);
-  const cleanSurveyResponses = (result.surveyResponses ?? []).slice(0, 20);
+  const cleanAnswers = sanitizePostAnswers(result.answers);
+  const cleanRoomOrder = sanitizeRoomOrder(result.roomOrder, cleanAnswers);
+  const cleanSurveyResponses = sanitizeSurveyResponses(result.surveyResponses);
+  const cleanEvents = sanitizeEvents(result.events);
+  const cleanSamples = downsampleSpatialSamples(result.samples);
 
   const batch = writeBatch(db);
 
@@ -627,13 +834,13 @@ export async function savePostSimulationForAccount(
     character: avatar,
     durationMs: safeDuration,
     surveyDurationMs: cleanSurveyDuration,
-    totalAnswered: 20,
+    totalAnswered: cleanAnswers.length,
     roomOrder: cleanRoomOrder,
-    answers: result.answers.slice(0, 20),
+    answers: cleanAnswers,
     surveyResponses: cleanSurveyResponses,
     moveTimeMs: safeMoveTime,
-    events: sanitizeEvents(result.events),
-    samples: downsampleSpatialSamples(result.samples),
+    events: cleanEvents,
+    samples: cleanSamples,
     updatedAt: serverTimestamp(),
   });
 
@@ -661,13 +868,20 @@ export async function savePostSimulationForAccount(
           diagnostic = `Account submission ID mismatch: server has ${String(acc.submissionId ?? 'none')}, queue has ${account.submissionId}.`;
         } else if (acc.postCompleted === true) {
           diagnostic = `Account already marked Post-Completed on server under ${String(acc.submissionId ?? '?')}.`;
+        } else if (acc.preAnsweredCount !== 20) {
+          diagnostic = `Account preAnsweredCount is ${String(acc.preAnsweredCount ?? 'missing')} instead of 20.`;
+        } else {
+          const accDemoIssue = inspectDemographicsIssue(acc.demographics);
+          if (accDemoIssue) {
+            diagnostic = `Account ${accDemoIssue}.`;
+          }
         }
       } else {
         diagnostic = `Participant account (${account.accountKey}) was not found on server.`;
       }
 
-      if (!diagnostic && result.answers.length !== 20) {
-        diagnostic = `Post-Simulation only recorded ${result.answers.length}/20 items.`;
+      if (!diagnostic && cleanAnswers.length !== 20) {
+        diagnostic = `Post-Simulation only recorded ${cleanAnswers.length}/20 items.`;
       } else if (!diagnostic && cleanSurveyResponses.length !== 20) {
         diagnostic = `Survey only recorded ${cleanSurveyResponses.length}/20 items.`;
       } else if (!diagnostic && cleanRoomOrder.length === 0) {
@@ -680,14 +894,7 @@ export async function savePostSimulationForAccount(
           if (!subSnap.exists()) {
             diagnostic = `Submission record (${account.submissionId}) does not exist on server.`;
           } else {
-            const s = subSnap.data();
-            if (s.stageStatus === 'completed') {
-              diagnostic = `Submission (${account.submissionId}) is already marked completed on server.`;
-            } else if (s.archiveStatus === 'archived') {
-              diagnostic = `Submission (${account.submissionId}) is archived on server.`;
-            } else if (s.accountKey !== account.accountKey) {
-              diagnostic = `Submission accountKey (${String(s.accountKey ?? 'none')}) does not match ${account.accountKey}.`;
-            }
+            diagnostic = inspectExistingSubmissionIssues(subSnap.data(), account, true);
           }
         } catch {
           // Ignore admin-only submission inspection errors for non-admin sessions
@@ -703,11 +910,19 @@ export async function savePostSimulationForAccount(
   }
 }
 
+export interface AdminRecoveryResult {
+  outcome: 'synced' | 'already_saved';
+  submissionId: string;
+  participant: string;
+  name: string;
+  kind: 'pre' | 'post';
+}
+
 export async function adminRecoverQueuedItem(
   item: PendingSyncItem,
   adminEmail: string
-): Promise<'synced' | 'already_saved'> {
-  const cleanEmail = adminEmail.trim().slice(0, 160);
+): Promise<AdminRecoveryResult> {
+  const cleanEmail = (auth.currentUser?.email || adminEmail).trim().slice(0, 160);
   if (item.kind === 'pre') {
     const pre = item.payload;
     const subId = pre.submissionId;
@@ -715,34 +930,24 @@ export async function adminRecoverQueuedItem(
     try {
       const existingSubSnap = await getDocFromServer(doc(db, COLLECTION_NAME, subId));
       if (existingSubSnap.exists()) {
-        return 'already_saved';
+        return {
+          outcome: 'already_saved',
+          submissionId: subId,
+          participant: pre.participant,
+          name: pre.demographics.name,
+          kind: 'pre',
+        };
       }
 
       const cleanParticipant =
         pre.participant.replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'PART01';
-      const gender = normalizeGender(pre.demographics.gender);
-      const genderOther =
-        gender === 'other'
-          ? (pre.demographics.genderOther || 'Unspecified').trim().slice(0, 60)
-          : '';
-      const demographicsPayload = {
-        name: pre.demographics.name.trim().slice(0, 80) || 'Unnamed',
-        age: Math.min(99, Math.max(7, Math.round(pre.demographics.age || 18))),
-        gender,
-        genderOther,
-        section: (pre.demographics.section || 'Unspecified').trim().slice(0, 60),
-        consented: true,
-        consentTimestamp: (
-          pre.demographics.consentTimestamp || new Date().toISOString()
-        ).slice(0, 40),
-      };
+      const demographicsPayload = buildDemographicsPayload(pre.demographics);
       const avatar: AvatarGender = pre.character === 'male' ? 'male' : 'female';
       const cleanPreDuration = Math.min(7200000, Math.max(0, Math.round(pre.preDurationMs || 0)));
       const cleanPreScore = Math.min(100, Math.max(0, Math.round(pre.preScorePercent)));
 
       const accSnap = await getDocFromServer(doc(db, ACCOUNTS_COLLECTION, pre.accountKey));
       if (accSnap.exists() && accSnap.data().submissionId === subId) {
-        // Account already exists pointing to this submission, create missing submission doc
         await setDoc(doc(db, COLLECTION_NAME, subId), {
           accountKey: pre.accountKey,
           stageStatus: 'pre_completed' as SubmissionStageStatus,
@@ -764,10 +969,15 @@ export async function adminRecoverQueuedItem(
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
         });
-        return 'synced';
+        return {
+          outcome: 'synced',
+          submissionId: subId,
+          participant: cleanParticipant,
+          name: demographicsPayload.name,
+          kind: 'pre',
+        };
       }
 
-      // If original accountKey is already used by another submission, assign a unique recovered accountKey
       const targetAccountKey = accSnap.exists()
         ? await computeParticipantAccountKey(`${pre.demographics.name}__${subId}`)
         : pre.accountKey;
@@ -811,7 +1021,13 @@ export async function adminRecoverQueuedItem(
         updatedAt: serverTimestamp(),
       });
       await batch.commit();
-      return 'synced';
+      return {
+        outcome: 'synced',
+        submissionId: subId,
+        participant: cleanParticipant,
+        name: demographicsPayload.name,
+        kind: 'pre',
+      };
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, path);
     }
@@ -820,7 +1036,7 @@ export async function adminRecoverQueuedItem(
   // Post-Sim + Survey Admin recovery
   const { result, account } = item;
   const subId = account.submissionId;
-  const path = `${COLLECTION_NAME}/${subId}`;
+  let activePath = `${COLLECTION_NAME}/${subId}`;
   try {
     const [subSnap, accSnap] = await Promise.all([
       getDocFromServer(doc(db, COLLECTION_NAME, subId)),
@@ -828,45 +1044,59 @@ export async function adminRecoverQueuedItem(
     ]);
 
     const avatar: AvatarGender = result.character === 'male' ? 'male' : 'female';
-    const safeDuration = Number.isFinite(result.durationMs)
-      ? Math.min(7200000, Math.max(0, Math.round(result.durationMs)))
+    const safeDuration = Number.isFinite(Number(result.durationMs))
+      ? Math.min(7200000, Math.max(0, Math.round(Number(result.durationMs))))
       : 0;
-    const safeMoveTime = Number.isFinite(result.moveTimeMs)
-      ? Math.min(7200000, Math.max(0, Math.round(result.moveTimeMs)))
+    const safeMoveTime = Number.isFinite(Number(result.moveTimeMs))
+      ? Math.min(7200000, Math.max(0, Math.round(Number(result.moveTimeMs))))
       : 0;
-    const rawSurveyDuration = result.surveyDurationMs ?? 0;
+    const rawSurveyDuration = Number(result.surveyDurationMs ?? 0);
     const cleanSurveyDuration = Number.isFinite(rawSurveyDuration)
       ? Math.min(7200000, Math.max(0, Math.round(rawSurveyDuration)))
       : 0;
-    const cleanRoomOrder = (
-      result.roomOrder.length > 0
-        ? result.roomOrder
-        : Array.from(new Set(result.answers.map((a) => a.roomId)))
-    ).slice(0, 4);
-    const cleanSurveyResponses = (result.surveyResponses ?? []).slice(0, 20);
-    const cleanAnswers = result.answers.slice(0, 20);
+    const cleanAnswers = sanitizePostAnswers(result.answers);
+    const cleanRoomOrder = sanitizeRoomOrder(result.roomOrder, cleanAnswers);
+    const cleanSurveyResponses = sanitizeSurveyResponses(result.surveyResponses);
     const cleanEvents = sanitizeEvents(result.events);
     const cleanSamples = downsampleSpatialSamples(result.samples);
+    const demographicsPayload = buildDemographicsPayload(account.demographics);
 
-    if (subSnap.exists() && subSnap.data().stageStatus === 'completed') {
-      if (accSnap.exists() && accSnap.data().postCompleted !== true && accSnap.data().submissionId === subId) {
+    if (
+      subSnap.exists() &&
+      subSnap.data().stageStatus === 'completed' &&
+      Array.isArray(subSnap.data().answers) &&
+      subSnap.data().answers.length >= 20
+    ) {
+      if (
+        accSnap.exists() &&
+        (accSnap.data().postCompleted !== true || accSnap.data().archiveStatus === 'archived') &&
+        accSnap.data().submissionId === subId
+      ) {
         const repairBatch = writeBatch(db);
         repairBatch.update(doc(db, ACCOUNTS_COLLECTION, account.accountKey), {
           postCompleted: true,
+          archiveStatus: 'active' as ArchiveStatus,
           character: avatar,
           updatedAt: serverTimestamp(),
         });
         await repairBatch.commit();
       }
-      return 'already_saved';
+      return {
+        outcome: 'already_saved',
+        submissionId: subId,
+        participant: account.participant,
+        name: demographicsPayload.name,
+        kind: 'post',
+      };
     }
 
-    const batch = writeBatch(db);
     if (subSnap.exists()) {
       const existingData = subSnap.data();
-      const existingNotes = typeof existingData.adminNotes === 'string' ? existingData.adminNotes.trim() : '';
+      const existingNotes =
+        typeof existingData.adminNotes === 'string' ? existingData.adminNotes.trim() : '';
       const nextNotes = existingNotes || 'Completed Post-Sim + Survey synced via Admin recovery.';
-      batch.update(doc(db, COLLECTION_NAME, subId), {
+
+      const subUpdatePayload: Record<string, unknown> = {
         stageStatus: 'completed' as SubmissionStageStatus,
         character: avatar,
         durationMs: safeDuration,
@@ -882,15 +1112,88 @@ export async function adminRecoverQueuedItem(
         adminNotes: nextNotes.slice(0, 1000),
         editedBy: cleanEmail,
         updatedAt: serverTimestamp(),
-      });
+      };
 
-      if (accSnap.exists() && accSnap.data().submissionId === subId) {
+      if (!existingData.accountKey) {
+        subUpdatePayload.accountKey = account.accountKey;
+      }
+      if (
+        typeof existingData.preDurationMs !== 'number' ||
+        existingData.preDurationMs < 0 ||
+        existingData.preDurationMs > 7200000
+      ) {
+        subUpdatePayload.preDurationMs = Math.min(
+          7200000,
+          Math.max(0, Math.round(account.preDurationMs || 0))
+        );
+      }
+      if (inspectDemographicsIssue(existingData.demographics)) {
+        subUpdatePayload.demographics = demographicsPayload;
+      }
+      if (Array.isArray(existingData.preAnswers) && existingData.preAnswers.length > 20) {
+        subUpdatePayload.preAnswers = existingData.preAnswers.slice(0, 20);
+      }
+
+      const shouldUpdateAccount =
+        accSnap.exists() && accSnap.data().submissionId === subId;
+
+      const batch = writeBatch(db);
+      batch.update(doc(db, COLLECTION_NAME, subId), subUpdatePayload);
+      if (shouldUpdateAccount) {
         batch.update(doc(db, ACCOUNTS_COLLECTION, account.accountKey), {
           postCompleted: true,
           archiveStatus: 'active' as ArchiveStatus,
           character: avatar,
           updatedAt: serverTimestamp(),
         });
+      }
+
+      try {
+        await batch.commit();
+        return {
+          outcome: 'synced',
+          submissionId: subId,
+          participant: account.participant,
+          name: demographicsPayload.name,
+          kind: 'post',
+        };
+      } catch (batchErr) {
+        // Isolate which document failed and surface exact diagnostic
+        try {
+          const singleSubBatch = writeBatch(db);
+          singleSubBatch.update(doc(db, COLLECTION_NAME, subId), subUpdatePayload);
+          await singleSubBatch.commit();
+        } catch (subErr) {
+          const issue = inspectExistingSubmissionIssues(existingData, account, false);
+          if (issue) {
+            handleFirestoreError(new Error(issue), OperationType.UPDATE, activePath);
+          }
+          handleFirestoreError(subErr, OperationType.UPDATE, activePath);
+        }
+
+        if (shouldUpdateAccount) {
+          activePath = `${ACCOUNTS_COLLECTION}/${account.accountKey}`;
+          try {
+            const singleAccBatch = writeBatch(db);
+            singleAccBatch.update(doc(db, ACCOUNTS_COLLECTION, account.accountKey), {
+              postCompleted: true,
+              archiveStatus: 'active' as ArchiveStatus,
+              character: avatar,
+              updatedAt: serverTimestamp(),
+            });
+            await singleAccBatch.commit();
+            return {
+              outcome: 'synced',
+              submissionId: subId,
+              participant: account.participant,
+              name: demographicsPayload.name,
+              kind: 'post',
+            };
+          } catch (accErr) {
+            handleFirestoreError(accErr, OperationType.UPDATE, activePath);
+          }
+        }
+        throw batchErr;
       }
     } else {
       const targetAccountKey =
@@ -899,23 +1202,8 @@ export async function adminRecoverQueuedItem(
           : account.accountKey;
       const cleanParticipant =
         account.participant.replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'PART01';
-      const gender = normalizeGender(account.demographics.gender);
-      const genderOther =
-        gender === 'other'
-          ? (account.demographics.genderOther || 'Unspecified').trim().slice(0, 60)
-          : '';
-      const demographicsPayload = {
-        name: account.demographics.name.trim().slice(0, 80) || 'Unnamed',
-        age: Math.min(99, Math.max(7, Math.round(account.demographics.age || 18))),
-        gender,
-        genderOther,
-        section: (account.demographics.section || 'Unspecified').trim().slice(0, 60),
-        consented: true,
-        consentTimestamp: (
-          account.demographics.consentTimestamp || new Date().toISOString()
-        ).slice(0, 40),
-      };
 
+      const batch = writeBatch(db);
       if (accSnap.exists() && accSnap.data().submissionId === subId) {
         batch.update(doc(db, ACCOUNTS_COLLECTION, targetAccountKey), {
           postCompleted: true,
@@ -963,12 +1251,18 @@ export async function adminRecoverQueuedItem(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
-    }
 
-    await batch.commit();
-    return 'synced';
+      await batch.commit();
+      return {
+        outcome: 'synced',
+        submissionId: subId,
+        participant: cleanParticipant,
+        name: demographicsPayload.name,
+        kind: 'post',
+      };
+    }
   } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreError(error, OperationType.WRITE, activePath);
   }
 }
 
