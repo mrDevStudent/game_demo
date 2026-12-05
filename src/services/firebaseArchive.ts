@@ -10,6 +10,7 @@ import {
 import {
   collection,
   doc,
+  enableNetwork,
   getDoc,
   getDocFromServer,
   getDocs,
@@ -49,7 +50,10 @@ export const db = (() => {
   try {
     return initializeFirestore(
       app,
-      { experimentalAutoDetectLongPolling: true },
+      {
+        experimentalAutoDetectLongPolling: true,
+        ignoreUndefinedProperties: true,
+      },
       firebaseConfig.firestoreDatabaseId
     );
   } catch {
@@ -57,6 +61,14 @@ export const db = (() => {
   }
 })();
 export const auth = getAuth(app);
+
+export async function wakeFirestoreNetwork(): Promise<void> {
+  try {
+    await enableNetwork(db);
+  } catch {
+    // Ignore if network wake-up is unsupported or already active
+  }
+}
 
 export const ADMIN_EMAILS: readonly string[] = [
   'boringassworld@gmail.com',
@@ -556,6 +568,24 @@ export async function savePreSimulationAccount(preResult: PreSimulationResult): 
   }
 }
 
+function sanitizeEvents(raw: TelemetryEvent[]): TelemetryEvent[] {
+  return raw.slice(0, 500).map((ev) => {
+    const clean: TelemetryEvent = {
+      t: Number.isFinite(ev.t) ? Math.max(0, Math.round(ev.t)) : 0,
+      type: String(ev.type ?? 'event'),
+    };
+    if (ev.roomId !== undefined) clean.roomId = ev.roomId;
+    if (ev.questionId !== undefined) clean.questionId = ev.questionId;
+    if (ev.selectedOption !== undefined) clean.selectedOption = ev.selectedOption;
+    if (ev.character !== undefined) clean.character = ev.character;
+    if (ev.gender !== undefined) clean.gender = ev.gender;
+    if (typeof ev.section === 'string' && ev.section.trim().length > 0) {
+      clean.section = ev.section.trim().slice(0, 60);
+    }
+    return clean;
+  });
+}
+
 export async function savePostSimulationForAccount(
   result: QuestResult,
   account: ParticipantAccount
@@ -591,7 +621,7 @@ export async function savePostSimulationForAccount(
     answers: result.answers.slice(0, 20),
     surveyResponses: cleanSurveyResponses,
     moveTimeMs: safeMoveTime,
-    events: result.events.slice(0, 500),
+    events: sanitizeEvents(result.events),
     samples: downsampleSpatialSamples(result.samples),
     updatedAt: serverTimestamp(),
   });

@@ -20,6 +20,9 @@ interface SessionRecoveryOverlayProps {
   isOnline: boolean;
   snapshot: SessionRecoverySnapshot;
   pendingSyncCount: number;
+  syncingQueue?: boolean;
+  lastSyncError?: string | null;
+  onSyncNow?: () => void;
   onContinue: () => void;
   onStartNew: () => void;
 }
@@ -39,6 +42,9 @@ export const SessionRecoveryOverlay: React.FC<SessionRecoveryOverlayProps> = ({
   isOnline,
   snapshot,
   pendingSyncCount,
+  syncingQueue = false,
+  lastSyncError = null,
+  onSyncNow,
   onContinue,
   onStartNew,
 }) => {
@@ -160,16 +166,36 @@ export const SessionRecoveryOverlay: React.FC<SessionRecoveryOverlayProps> = ({
           </div>
 
           {pendingSyncCount > 0 && (
-            <div className="flex items-center gap-1.5 pt-1 text-[11px] font-medium text-amber-800 dark:text-amber-200">
-              {isOnline ? (
-                <CloudUpload className="w-3.5 h-3.5 text-[#6D28D9] dark:text-violet-300 animate-pulse shrink-0" />
-              ) : (
-                <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+            <div className="pt-1 space-y-1.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-medium text-amber-800 dark:text-amber-200">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  {isOnline ? (
+                    <CloudUpload className="w-3.5 h-3.5 text-[#6D28D9] dark:text-violet-300 animate-pulse shrink-0" />
+                  ) : (
+                    <RefreshCw className="w-3.5 h-3.5 shrink-0" />
+                  )}
+                  <span>
+                    {pendingSyncCount} completed submission{pendingSyncCount > 1 ? 's' : ''} queued on
+                    this device for automatic cloud sync.
+                  </span>
+                </div>
+                {isOnline && onSyncNow && (
+                  <button
+                    type="button"
+                    disabled={syncingQueue}
+                    onClick={onSyncNow}
+                    className="inline-flex items-center gap-1 font-semibold underline hover:text-amber-950 dark:hover:text-white disabled:opacity-60 shrink-0"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${syncingQueue ? 'animate-spin' : ''}`} />
+                    <span>{syncingQueue ? 'Syncing…' : 'Sync Now'}</span>
+                  </button>
+                )}
+              </div>
+              {lastSyncError && (
+                <p className="text-[11px] text-rose-700 dark:text-rose-300 break-words">
+                  Sync issue: {lastSyncError}
+                </p>
               )}
-              <span>
-                {pendingSyncCount} completed submission{pendingSyncCount > 1 ? 's' : ''} queued on
-                this device for automatic cloud sync.
-              </span>
             </div>
           )}
         </div>

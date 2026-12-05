@@ -13,10 +13,12 @@ import {
   Lock,
   LogIn,
   LogOut,
+  RefreshCw,
   Save,
   Search,
   ShieldCheck,
   Unlock,
+  WifiOff,
   X,
 } from 'lucide-react';
 import {
@@ -65,6 +67,10 @@ import {
   downloadSvgFile,
 } from '../utils/svgReport';
 import {
+  loadPendingSyncQueue,
+  PendingSyncItem,
+} from '../services/offlineSafetyNet';
+import {
   buildArchiveCohortCsv,
   buildArchiveCohortXlsx,
   downloadCsvFile,
@@ -76,6 +82,12 @@ interface AdminDashboardProps {
   activeStage: SimulationStage;
   lockedSections: string[];
   stageModeMeta?: SimulationModeMeta;
+  pendingSyncCount?: number;
+  onFlushPendingSync?: () => Promise<{
+    syncedCount: number;
+    remainingCount: number;
+    lastError: string | null;
+  }>;
   onClose: () => void;
 }
 
@@ -91,6 +103,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   activeStage,
   lockedSections,
   stageModeMeta,
+  pendingSyncCount = 0,
+  onFlushPendingSync,
   onClose,
 }) => {
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -121,6 +135,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [stageError, setStageError] = useState<string | null>(null);
   const [savingSectionLocks, setSavingSectionLocks] = useState(false);
   const [sectionLocksOpen, setSectionLocksOpen] = useState(true);
+  const [localQueueItems, setLocalQueueItems] = useState<PendingSyncItem[]>([]);
+  const [flushingLocalQueue, setFlushingLocalQueue] = useState(false);
+  const [localQueueStatus, setLocalQueueStatus] = useState<string | null>(null);
 
   // Editable form state
   const [draftName, setDraftName] = useState('');
@@ -186,6 +203,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     lastSyncedSignatureRef.current = signature;
     void syncArchivedParticipantAccounts(records);
   }, [open, authReady, isAdmin, records]);
+
+  useEffect(() => {
+    if (!open || !authReady || !isAdmin) return;
+    setLocalQueueItems(loadPendingSyncQueue());
+  }, [open, authReady, isAdmin, pendingSyncCount]);
 
   useEffect(() => {
     if (!open || !authReady || !isAdmin) {
@@ -504,6 +526,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       csv,
       `ethos-active-datasheet-${new Date().toISOString().slice(0, 10)}.csv`
     );
+  };
+
+  const handleAdminFlushQueue = async () => {
+    if (!onFlushPendingSync || flushingLocalQueue) return;
+    setFlushingLocalQueue(true);
+    setLocalQueueStatus(null);
+    try {
+      const res = await onFlushPendingSync();
+      setLocalQueueItems(loadPendingSyncQueue());
+      if (res.remainingCount === 0) {
+        setLocalQueueStatus(
+          res.syncedCount > 0
+            ? `Synced ${res.syncedCount} queued submission${res.syncedCount > 1 ? 's' : ''} to cloud.`
+            : 'Local sync queue is now empty.'
+        );
+      } else {
+        setLocalQueueStatus(
+          `${res.syncedCount} synced, ${res.remainingCount} still queued${res.lastError ? ` · Error: ${res.lastError}` : ''}.`
+        );
+      }
+    } finally {
+      setFlushingLocalQueue(false);
+    }
+  };
+
+  const handleDownloadLocalQueueBackup = () => {
+    const items = loadPendingSyncQueue();
+    if (items.length === 0) return;
+    const blob = new Blob([JSON.stringify(items, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `ethos-queued-device-backup-${new Date().toISOString().slice(0, 10)}.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
   };
 
   return (
@@ -838,6 +897,77 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               )}
             </div>
+
+            {localQueueItems.length > 0 && (
+              <div className="border-b border-amber-200 dark:border-amber-500/40 bg-amber-50/90 dark:bg-amber-950/40 px-4 sm:px-5 py-2.5 shrink-0 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-amber-900 dark:text-amber-200">
+                    <WifiOff className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      Local Device Sync Queue ({localQueueItems.length} unsynced record
+                      {localQueueItems.length > 1 ? 's' : ''} on this browser)
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {onFlushPendingSync && (
+                      <button
+                        type="button"
+                        disabled={flushingLocalQueue}
+                        onClick={() => void handleAdminFlushQueue()}
+                        className="inline-flex items-center gap-1 rounded-lg bg-amber-600 hover:bg-amber-700 px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-60 transition-colors"
+                      >
+                        <RefreshCw
+                          className={`w-3 h-3 ${flushingLocalQueue ? 'animate-spin' : ''}`}
+                        />
+                        <span>{flushingLocalQueue ? 'Syncing…' : 'Retry Cloud Sync'}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleDownloadLocalQueueBackup}
+                      className="inline-flex items-center gap-1 rounded-lg border border-amber-300 dark:border-amber-500/50 bg-white dark:bg-[#162856] px-2.5 py-1 text-[11px] font-semibold text-amber-900 dark:text-amber-200 hover:bg-amber-100/60 transition-colors"
+                    >
+                      <Download className="w-3 h-3" />
+                      <span>Download Queue Backup (.json)</span>
+                    </button>
+                  </div>
+                </div>
+                {localQueueStatus && (
+                  <p className="text-[11px] font-semibold text-amber-950 dark:text-amber-100">
+                    {localQueueStatus}
+                  </p>
+                )}
+                <div className="flex flex-wrap gap-1.5">
+                  {localQueueItems.map((qItem) => {
+                    const name =
+                      qItem.kind === 'pre'
+                        ? qItem.payload.demographics.name
+                        : qItem.account.demographics.name;
+                    const code =
+                      qItem.kind === 'pre'
+                        ? qItem.payload.participant
+                        : qItem.result.participant || qItem.account.participant;
+                    return (
+                      <div
+                        key={qItem.id}
+                        className="rounded-lg bg-white/90 dark:bg-[#0D1B3E] border border-amber-200 dark:border-amber-500/30 px-2.5 py-1 text-[11px] text-slate-800 dark:text-slate-100"
+                      >
+                        <span className="font-mono-tabular font-bold text-[#6D28D9] dark:text-violet-300">
+                          {code}
+                        </span>{' '}
+                        · <span className="font-semibold">{name || 'Participant'}</span> (
+                        {qItem.kind === 'pre' ? 'Pre-Sim' : 'Post-Sim + Survey'})
+                        {qItem.lastError && (
+                          <span className="block text-[10px] text-rose-700 dark:text-rose-300">
+                            {qItem.lastError}
+                          </span>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
 
             <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[340px_1fr] overflow-y-auto lg:overflow-hidden">
             {/* Left Sidebar: Archive Records List */}

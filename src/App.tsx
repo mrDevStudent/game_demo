@@ -34,6 +34,7 @@ import {
   savePreSimulationAccount,
   SimulationModeMeta,
   subscribeSimulationMode,
+  wakeFirestoreNetwork,
 } from './services/firebaseArchive';
 import {
   CanvasProgressSnapshot,
@@ -53,6 +54,7 @@ import {
   saveCachedStageMode,
   saveRecoverySnapshot,
   SessionRecoverySnapshot,
+  updatePendingSyncItemError,
   upsertCachedAccount,
 } from './services/offlineSafetyNet';
 import { soundEngine } from './audio/soundEngine';
@@ -85,13 +87,27 @@ function generateParticipantCode(): string {
   return Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
 }
 
-const ARCHIVE_TIMEOUT_MS = 12000;
+const ARCHIVE_TIMEOUT_MS = 15000;
+const BACKGROUND_SYNC_TIMEOUT_MS = 25000;
 
 class ArchiveTimeoutError extends Error {
   constructor() {
     super('Archive request timed out');
     this.name = 'ArchiveTimeoutError';
   }
+}
+
+function formatArchiveError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  try {
+    const parsed = JSON.parse(raw) as { error?: string; operationType?: string; path?: string };
+    if (parsed && typeof parsed.error === 'string') {
+      return parsed.path ? `${parsed.error} (${parsed.path})` : parsed.error;
+    }
+  } catch {
+    // Not a JSON-wrapped Firestore error
+  }
+  return raw;
 }
 
 function withArchiveTimeout<T>(promise: Promise<T>, ms = ARCHIVE_TIMEOUT_MS): Promise<T> {
@@ -164,6 +180,8 @@ export default function App() {
   const [pendingSyncCount, setPendingSyncCount] = useState<number>(
     () => loadPendingSyncQueue().length
   );
+  const [syncingQueue, setSyncingQueue] = useState(false);
+  const [lastSyncError, setLastSyncError] = useState<string | null>(null);
   const [recoveryPrompt, setRecoveryPrompt] = useState<{
     mode: 'startup_recovery' | 'connection_interrupted';
     snapshot: SessionRecoverySnapshot;
@@ -360,40 +378,71 @@ export default function App() {
     saveRecoverySnapshot(buildCurrentSnapshot());
   }, [activeAccount, archiveConfirmed, buildCurrentSnapshot, demographics, phase, preResult, result]);
 
-  const flushPendingSyncQueue = useCallback(async () => {
-    if (flushingSyncRef.current) return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    const queue = loadPendingSyncQueue();
-    if (queue.length === 0) {
+  const flushPendingSyncQueue = useCallback(async (): Promise<{
+    syncedCount: number;
+    remainingCount: number;
+    lastError: string | null;
+  }> => {
+    const initialQueue = loadPendingSyncQueue();
+    if (initialQueue.length === 0) {
       setPendingSyncCount(0);
-      return;
+      setLastSyncError(null);
+      return { syncedCount: 0, remainingCount: 0, lastError: null };
+    }
+    if (flushingSyncRef.current) {
+      return {
+        syncedCount: 0,
+        remainingCount: initialQueue.length,
+        lastError: lastSyncError,
+      };
+    }
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      return {
+        syncedCount: 0,
+        remainingCount: initialQueue.length,
+        lastError: 'Device appears offline.',
+      };
     }
 
     flushingSyncRef.current = true;
+    setSyncingQueue(true);
     let syncedCount = 0;
+    let latestErr: string | null = null;
     const syncedIds = new Set<string>();
     try {
-      for (const item of queue) {
+      await wakeFirestoreNetwork();
+      for (const item of initialQueue) {
+        const writePromise: Promise<unknown> =
+          item.kind === 'pre'
+            ? savePreSimulationAccount(item.payload)
+            : savePostSimulationForAccount(item.result, item.account);
         try {
-          if (item.kind === 'pre') {
-            await withArchiveTimeout(savePreSimulationAccount(item.payload), ARCHIVE_TIMEOUT_MS);
-          } else {
-            await withArchiveTimeout(
-              savePostSimulationForAccount(item.result, item.account),
-              ARCHIVE_TIMEOUT_MS
-            );
-          }
+          await withArchiveTimeout(writePromise, BACKGROUND_SYNC_TIMEOUT_MS);
           removePendingSyncItem(item.id);
           syncedIds.add(item.id);
           syncedCount += 1;
-        } catch {
-          // Keep remaining item queued until connectivity stabilizes
+        } catch (err) {
+          const msg =
+            err instanceof ArchiveTimeoutError
+              ? 'Upload timed out waiting for server response.'
+              : formatArchiveError(err);
+          latestErr = msg;
+          updatePendingSyncItemError(item.id, msg);
+          if (err instanceof ArchiveTimeoutError) {
+            void writePromise
+              .then(() => {
+                removePendingSyncItem(item.id);
+                setPendingSyncCount(loadPendingSyncQueue().length);
+              })
+              .catch((lateErr) => {
+                updatePendingSyncItemError(item.id, formatArchiveError(lateErr));
+              });
+          }
         }
       }
-    } finally {
-      flushingSyncRef.current = false;
       const remaining = loadPendingSyncQueue();
       setPendingSyncCount(remaining.length);
+      setLastSyncError(remaining.length === 0 ? null : latestErr);
       if (syncedCount > 0) {
         if (
           (preResult && syncedIds.has(preResult.submissionId)) ||
@@ -413,8 +462,16 @@ export default function App() {
           `Connection restored · Synced ${syncedCount} offline record${syncedCount > 1 ? 's' : ''}`
         );
       }
+      return {
+        syncedCount,
+        remainingCount: remaining.length,
+        lastError: remaining.length === 0 ? null : latestErr,
+      };
+    } finally {
+      flushingSyncRef.current = false;
+      setSyncingQueue(false);
     }
-  }, [activeAccount?.accountKey, activeAccount?.submissionId, preResult, result, showToast]);
+  }, [activeAccount?.accountKey, activeAccount?.submissionId, lastSyncError, preResult, result, showToast]);
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || navigator.onLine) {
@@ -642,6 +699,7 @@ export default function App() {
       return;
     }
 
+    void wakeFirestoreNetwork();
     const writePromise = savePreSimulationAccount(payload);
 
     try {
@@ -651,11 +709,14 @@ export default function App() {
       archiveConfirmedRef.current = true;
       setArchiveConfirmed(true);
       setArchiveState('saved');
+      setArchiveError(null);
     } catch (err) {
       setPendingSyncCount(loadPendingSyncQueue().length);
       setArchiveState('offline_queued');
       if (err instanceof ArchiveTimeoutError) {
-        setArchiveError(null);
+        const timeoutMsg = 'Upload timed out waiting for server response.';
+        updatePendingSyncItemError(payload.submissionId, timeoutMsg);
+        setArchiveError(timeoutMsg);
         void writePromise
           .then(() => {
             removePendingSyncItem(payload.submissionId);
@@ -663,12 +724,17 @@ export default function App() {
             archiveConfirmedRef.current = true;
             setArchiveConfirmed(true);
             setArchiveState('saved');
+            setArchiveError(null);
           })
-          .catch(() => {
-            // Item remains safely in pendingSyncQueue for background retry
+          .catch((lateErr) => {
+            const lateMsg = formatArchiveError(lateErr);
+            updatePendingSyncItemError(payload.submissionId, lateMsg);
+            setArchiveError(lateMsg);
           });
-      } else if (typeof navigator === 'undefined' || navigator.onLine) {
-        setArchiveError(err instanceof Error ? err.message : 'Save queued locally');
+      } else {
+        const msg = formatArchiveError(err);
+        updatePendingSyncItemError(payload.submissionId, msg);
+        setArchiveError(msg);
       }
     }
   }, []);
@@ -793,6 +859,7 @@ export default function App() {
         return;
       }
 
+      void wakeFirestoreNetwork();
       const writePromise = savePostSimulationForAccount(questResult, account);
 
       try {
@@ -802,11 +869,14 @@ export default function App() {
         archiveConfirmedRef.current = true;
         setArchiveConfirmed(true);
         setArchiveState('saved');
+        setArchiveError(null);
       } catch (err) {
         setPendingSyncCount(loadPendingSyncQueue().length);
         setArchiveState('offline_queued');
         if (err instanceof ArchiveTimeoutError) {
-          setArchiveError(null);
+          const timeoutMsg = 'Upload timed out waiting for server response.';
+          updatePendingSyncItemError(syncId, timeoutMsg);
+          setArchiveError(timeoutMsg);
           void writePromise
             .then(() => {
               removePendingSyncItem(syncId);
@@ -814,12 +884,17 @@ export default function App() {
               archiveConfirmedRef.current = true;
               setArchiveConfirmed(true);
               setArchiveState('saved');
+              setArchiveError(null);
             })
-            .catch(() => {
-              // Item remains safely in pendingSyncQueue for background retry
+            .catch((lateErr) => {
+              const lateMsg = formatArchiveError(lateErr);
+              updatePendingSyncItemError(syncId, lateMsg);
+              setArchiveError(lateMsg);
             });
-        } else if (typeof navigator === 'undefined' || navigator.onLine) {
-          setArchiveError(err instanceof Error ? err.message : 'Save queued locally');
+        } else {
+          const msg = formatArchiveError(err);
+          updatePendingSyncItemError(syncId, msg);
+          setArchiveError(msg);
         }
       }
     },
@@ -1421,7 +1496,11 @@ export default function App() {
             archiveState={archiveState}
             archiveError={archiveError}
             onRetryArchive={() => {
-              if (preResult) void persistPreSimulation(preResult);
+              if (preResult) {
+                void persistPreSimulation(preResult).then(() => flushPendingSyncQueue());
+              } else {
+                void flushPendingSyncQueue();
+              }
             }}
             onDoneForLater={resetToLanding}
           />
@@ -1491,7 +1570,11 @@ export default function App() {
             archiveState={archiveState}
             archiveError={archiveError}
             onRetryArchive={() => {
-              if (result && activeAccount) void persistPostResult(result, activeAccount);
+              if (result && activeAccount) {
+                void persistPostResult(result, activeAccount).then(() => flushPendingSyncQueue());
+              } else {
+                void flushPendingSyncQueue();
+              }
             }}
             onRestart={resetToLanding}
           />
@@ -1517,6 +1600,11 @@ export default function App() {
             isOnline={isOnline}
             snapshot={recoveryPrompt.snapshot}
             pendingSyncCount={pendingSyncCount}
+            syncingQueue={syncingQueue}
+            lastSyncError={lastSyncError}
+            onSyncNow={() => {
+              void flushPendingSyncQueue();
+            }}
             onContinue={handleContinueRecoveredSession}
             onStartNew={resetToLanding}
           />
@@ -1528,6 +1616,8 @@ export default function App() {
           activeStage={activeStageMode}
           lockedSections={lockedSections}
           stageModeMeta={stageModeMeta}
+          pendingSyncCount={pendingSyncCount}
+          onFlushPendingSync={flushPendingSyncQueue}
           onClose={() => setAdminOpen(false)}
         />
       </div>

@@ -69,17 +69,24 @@ export const PreCompletionSummary: React.FC<PreCompletionSummaryProps> = ({
               </span>
             )}
             {archiveState === 'offline_queued' && (
-              <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-500/30 px-3 py-1.5 text-xs font-medium text-amber-800 dark:text-amber-200">
-                <WifiOff className="w-3.5 h-3.5 shrink-0" />
-                <span>Saved locally on this device · Auto-syncs when internet returns</span>
-                <button
-                  type="button"
-                  onClick={onRetryArchive}
-                  className="inline-flex items-center gap-1 font-semibold underline hover:text-amber-950 dark:hover:text-white"
-                >
-                  <RefreshCw className="w-3 h-3" />
-                  <span>Sync Now</span>
-                </button>
+              <div className="inline-flex flex-col items-center gap-1 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-500/30 px-3 py-2 text-xs font-medium text-amber-800 dark:text-amber-200 max-w-md">
+                <div className="inline-flex flex-wrap items-center justify-center gap-2">
+                  <WifiOff className="w-3.5 h-3.5 shrink-0" />
+                  <span>Saved locally on this device · Auto-syncs when internet returns</span>
+                  <button
+                    type="button"
+                    onClick={onRetryArchive}
+                    className="inline-flex items-center gap-1 font-semibold underline hover:text-amber-950 dark:hover:text-white"
+                  >
+                    <RefreshCw className="w-3 h-3" />
+                    <span>Sync Now</span>
+                  </button>
+                </div>
+                {archiveError && (
+                  <span className="text-[11px] text-rose-700 dark:text-rose-300 break-words text-center">
+                    Sync error: {archiveError}
+                  </span>
+                )}
               </div>
             )}
             {archiveState === 'error' && (

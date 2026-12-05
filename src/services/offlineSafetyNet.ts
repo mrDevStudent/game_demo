@@ -56,6 +56,8 @@ export type PendingSyncItem =
       kind: 'pre';
       createdAtMs: number;
       payload: PreSimulationResult;
+      lastError?: string;
+      lastAttemptAtMs?: number;
     }
   | {
       id: string;
@@ -63,6 +65,8 @@ export type PendingSyncItem =
       createdAtMs: number;
       result: QuestResult;
       account: ParticipantAccount;
+      lastError?: string;
+      lastAttemptAtMs?: number;
     };
 
 function isStorageAvailable(): boolean {
@@ -181,7 +185,11 @@ export function loadPendingSyncQueue(): PendingSyncItem[] {
     const raw = window.localStorage.getItem(SYNC_QUEUE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? (parsed as PendingSyncItem[]) : [];
+    if (!Array.isArray(parsed)) return [];
+    return (parsed as PendingSyncItem[]).sort((a, b) => {
+      if (a.kind !== b.kind) return a.kind === 'pre' ? -1 : 1;
+      return a.createdAtMs - b.createdAtMs;
+    });
   } catch {
     return [];
   }
@@ -193,6 +201,28 @@ export function enqueuePendingSync(item: PendingSyncItem): void {
     const existing = loadPendingSyncQueue().filter((x) => x.id !== item.id);
     existing.push(item);
     window.localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(existing));
+  } catch {
+    // Ignore storage error
+  }
+}
+
+export function updatePendingSyncItemError(id: string, errorMessage?: string): void {
+  if (!isStorageAvailable()) return;
+  try {
+    const queue = loadPendingSyncQueue();
+    let changed = false;
+    const next = queue.map((item) => {
+      if (item.id !== id) return item;
+      changed = true;
+      return {
+        ...item,
+        lastAttemptAtMs: Date.now(),
+        lastError: errorMessage ? errorMessage.slice(0, 300) : undefined,
+      };
+    });
+    if (changed) {
+      window.localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(next));
+    }
   } catch {
     // Ignore storage error
   }
