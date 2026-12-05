@@ -1618,6 +1618,13 @@ export default function App() {
           stageModeMeta={stageModeMeta}
           pendingSyncCount={pendingSyncCount}
           onFlushPendingSync={flushPendingSyncQueue}
+          onPendingQueueChanged={() => {
+            const remaining = loadPendingSyncQueue();
+            setPendingSyncCount(remaining.length);
+            if (remaining.length === 0) {
+              setLastSyncError(null);
+            }
+          }}
           onClose={() => setAdminOpen(false)}
         />
       </div>

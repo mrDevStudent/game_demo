@@ -44,6 +44,7 @@ import {
   SubmissionStageStatus,
   TelemetryEvent,
 } from '../types';
+import { PendingSyncItem } from './offlineSafetyNet';
 
 const app = initializeApp(firebaseConfig);
 export const db = (() => {
@@ -556,13 +557,23 @@ export async function savePreSimulationAccount(preResult: PreSimulationResult): 
   try {
     await batch.commit();
   } catch (error) {
+    let diagnostic: string | null = null;
     try {
       const existingSnap = await getDocFromServer(doc(db, ACCOUNTS_COLLECTION, accountKey));
-      if (existingSnap.exists() && existingSnap.data().submissionId === submissionId) {
-        return;
+      if (existingSnap.exists()) {
+        const d = existingSnap.data();
+        if (d.submissionId === submissionId) {
+          return;
+        }
+        diagnostic = `Duplicate name "${demographicsPayload.name}" already registered under code ${String(d.participant ?? '?')} (${String(d.submissionId ?? '?')}).`;
+      } else if (preResult.preAnswers.length !== 20) {
+        diagnostic = `Incomplete Pre-Simulation: ${preResult.preAnswers.length}/20 items answered.`;
       }
     } catch {
-      // Ignore verification lookup error and rethrow original write error
+      // Ignore verification lookup error and fall back to original write error
+    }
+    if (diagnostic) {
+      handleFirestoreError(new Error(diagnostic), OperationType.WRITE, path);
     }
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -636,19 +647,328 @@ export async function savePostSimulationForAccount(
     await batch.commit();
     return account.submissionId;
   } catch (error) {
+    let diagnostic: string | null = null;
     try {
       const existingSnap = await getDocFromServer(doc(db, ACCOUNTS_COLLECTION, account.accountKey));
-      if (
-        existingSnap.exists() &&
-        existingSnap.data().postCompleted === true &&
-        existingSnap.data().submissionId === account.submissionId
-      ) {
-        return account.submissionId;
+      if (existingSnap.exists()) {
+        const acc = existingSnap.data();
+        if (acc.postCompleted === true && acc.submissionId === account.submissionId) {
+          return account.submissionId;
+        }
+        if (acc.archiveStatus === 'archived') {
+          diagnostic = `Account "${account.demographics.name}" (${account.participant}) is archived on server. Restore it in Admin Dashboard to sync.`;
+        } else if (acc.submissionId !== account.submissionId) {
+          diagnostic = `Account submission ID mismatch: server has ${String(acc.submissionId ?? 'none')}, queue has ${account.submissionId}.`;
+        } else if (acc.postCompleted === true) {
+          diagnostic = `Account already marked Post-Completed on server under ${String(acc.submissionId ?? '?')}.`;
+        }
+      } else {
+        diagnostic = `Participant account (${account.accountKey}) was not found on server.`;
+      }
+
+      if (!diagnostic && result.answers.length !== 20) {
+        diagnostic = `Post-Simulation only recorded ${result.answers.length}/20 items.`;
+      } else if (!diagnostic && cleanSurveyResponses.length !== 20) {
+        diagnostic = `Survey only recorded ${cleanSurveyResponses.length}/20 items.`;
+      } else if (!diagnostic && cleanRoomOrder.length === 0) {
+        diagnostic = `Room visit order is empty.`;
+      }
+
+      if (!diagnostic && auth.currentUser) {
+        try {
+          const subSnap = await getDocFromServer(doc(db, COLLECTION_NAME, account.submissionId));
+          if (!subSnap.exists()) {
+            diagnostic = `Submission record (${account.submissionId}) does not exist on server.`;
+          } else {
+            const s = subSnap.data();
+            if (s.stageStatus === 'completed') {
+              diagnostic = `Submission (${account.submissionId}) is already marked completed on server.`;
+            } else if (s.archiveStatus === 'archived') {
+              diagnostic = `Submission (${account.submissionId}) is archived on server.`;
+            } else if (s.accountKey !== account.accountKey) {
+              diagnostic = `Submission accountKey (${String(s.accountKey ?? 'none')}) does not match ${account.accountKey}.`;
+            }
+          }
+        } catch {
+          // Ignore admin-only submission inspection errors for non-admin sessions
+        }
       }
     } catch {
-      // Ignore verification lookup error and rethrow original write error
+      // Ignore verification lookup error and fall back to original write error
+    }
+    if (diagnostic) {
+      handleFirestoreError(new Error(diagnostic), OperationType.UPDATE, path);
     }
     handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function adminRecoverQueuedItem(
+  item: PendingSyncItem,
+  adminEmail: string
+): Promise<'synced' | 'already_saved'> {
+  const cleanEmail = adminEmail.trim().slice(0, 160);
+  if (item.kind === 'pre') {
+    const pre = item.payload;
+    const subId = pre.submissionId;
+    const path = `${COLLECTION_NAME}/${subId}`;
+    try {
+      const existingSubSnap = await getDocFromServer(doc(db, COLLECTION_NAME, subId));
+      if (existingSubSnap.exists()) {
+        return 'already_saved';
+      }
+
+      const cleanParticipant =
+        pre.participant.replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'PART01';
+      const gender = normalizeGender(pre.demographics.gender);
+      const genderOther =
+        gender === 'other'
+          ? (pre.demographics.genderOther || 'Unspecified').trim().slice(0, 60)
+          : '';
+      const demographicsPayload = {
+        name: pre.demographics.name.trim().slice(0, 80) || 'Unnamed',
+        age: Math.min(99, Math.max(7, Math.round(pre.demographics.age || 18))),
+        gender,
+        genderOther,
+        section: (pre.demographics.section || 'Unspecified').trim().slice(0, 60),
+        consented: true,
+        consentTimestamp: (
+          pre.demographics.consentTimestamp || new Date().toISOString()
+        ).slice(0, 40),
+      };
+      const avatar: AvatarGender = pre.character === 'male' ? 'male' : 'female';
+      const cleanPreDuration = Math.min(7200000, Math.max(0, Math.round(pre.preDurationMs || 0)));
+      const cleanPreScore = Math.min(100, Math.max(0, Math.round(pre.preScorePercent)));
+
+      const accSnap = await getDocFromServer(doc(db, ACCOUNTS_COLLECTION, pre.accountKey));
+      if (accSnap.exists() && accSnap.data().submissionId === subId) {
+        // Account already exists pointing to this submission, create missing submission doc
+        await setDoc(doc(db, COLLECTION_NAME, subId), {
+          accountKey: pre.accountKey,
+          stageStatus: 'pre_completed' as SubmissionStageStatus,
+          participant: cleanParticipant,
+          demographics: demographicsPayload,
+          character: avatar,
+          durationMs: 0,
+          preDurationMs: cleanPreDuration,
+          totalAnswered: 0,
+          roomOrder: [],
+          preAnswers: pre.preAnswers.slice(0, 20),
+          answers: [],
+          moveTimeMs: 0,
+          events: [],
+          samples: [],
+          archiveStatus: 'active' as ArchiveStatus,
+          adminNotes: 'Recovered by Admin from local device sync queue.',
+          editedBy: cleanEmail,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+        return 'synced';
+      }
+
+      // If original accountKey is already used by another submission, assign a unique recovered accountKey
+      const targetAccountKey = accSnap.exists()
+        ? await computeParticipantAccountKey(`${pre.demographics.name}__${subId}`)
+        : pre.accountKey;
+
+      const batch = writeBatch(db);
+      batch.set(doc(db, ACCOUNTS_COLLECTION, targetAccountKey), {
+        accountKey: targetAccountKey,
+        participant: cleanParticipant,
+        submissionId: subId,
+        demographics: demographicsPayload,
+        character: avatar,
+        preScorePercent: cleanPreScore,
+        preAnsweredCount: 20,
+        preDurationMs: cleanPreDuration,
+        postCompleted: false,
+        archiveStatus: 'active' as ArchiveStatus,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      batch.set(doc(db, COLLECTION_NAME, subId), {
+        accountKey: targetAccountKey,
+        stageStatus: 'pre_completed' as SubmissionStageStatus,
+        participant: cleanParticipant,
+        demographics: demographicsPayload,
+        character: avatar,
+        durationMs: 0,
+        preDurationMs: cleanPreDuration,
+        totalAnswered: 0,
+        roomOrder: [],
+        preAnswers: pre.preAnswers.slice(0, 20),
+        answers: [],
+        moveTimeMs: 0,
+        events: [],
+        samples: [],
+        archiveStatus: 'active' as ArchiveStatus,
+        adminNotes: accSnap.exists()
+          ? 'Recovered by Admin from local device sync queue (separate record from earlier name match).'
+          : 'Recovered by Admin from local device sync queue.',
+        editedBy: cleanEmail,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      await batch.commit();
+      return 'synced';
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, path);
+    }
+  }
+
+  // Post-Sim + Survey Admin recovery
+  const { result, account } = item;
+  const subId = account.submissionId;
+  const path = `${COLLECTION_NAME}/${subId}`;
+  try {
+    const [subSnap, accSnap] = await Promise.all([
+      getDocFromServer(doc(db, COLLECTION_NAME, subId)),
+      getDocFromServer(doc(db, ACCOUNTS_COLLECTION, account.accountKey)),
+    ]);
+
+    const avatar: AvatarGender = result.character === 'male' ? 'male' : 'female';
+    const safeDuration = Number.isFinite(result.durationMs)
+      ? Math.min(7200000, Math.max(0, Math.round(result.durationMs)))
+      : 0;
+    const safeMoveTime = Number.isFinite(result.moveTimeMs)
+      ? Math.min(7200000, Math.max(0, Math.round(result.moveTimeMs)))
+      : 0;
+    const rawSurveyDuration = result.surveyDurationMs ?? 0;
+    const cleanSurveyDuration = Number.isFinite(rawSurveyDuration)
+      ? Math.min(7200000, Math.max(0, Math.round(rawSurveyDuration)))
+      : 0;
+    const cleanRoomOrder = (
+      result.roomOrder.length > 0
+        ? result.roomOrder
+        : Array.from(new Set(result.answers.map((a) => a.roomId)))
+    ).slice(0, 4);
+    const cleanSurveyResponses = (result.surveyResponses ?? []).slice(0, 20);
+    const cleanAnswers = result.answers.slice(0, 20);
+    const cleanEvents = sanitizeEvents(result.events);
+    const cleanSamples = downsampleSpatialSamples(result.samples);
+
+    if (subSnap.exists() && subSnap.data().stageStatus === 'completed') {
+      if (accSnap.exists() && accSnap.data().postCompleted !== true && accSnap.data().submissionId === subId) {
+        const repairBatch = writeBatch(db);
+        repairBatch.update(doc(db, ACCOUNTS_COLLECTION, account.accountKey), {
+          postCompleted: true,
+          character: avatar,
+          updatedAt: serverTimestamp(),
+        });
+        await repairBatch.commit();
+      }
+      return 'already_saved';
+    }
+
+    const batch = writeBatch(db);
+    if (subSnap.exists()) {
+      const existingData = subSnap.data();
+      const existingNotes = typeof existingData.adminNotes === 'string' ? existingData.adminNotes.trim() : '';
+      const nextNotes = existingNotes || 'Completed Post-Sim + Survey synced via Admin recovery.';
+      batch.update(doc(db, COLLECTION_NAME, subId), {
+        stageStatus: 'completed' as SubmissionStageStatus,
+        character: avatar,
+        durationMs: safeDuration,
+        surveyDurationMs: cleanSurveyDuration,
+        totalAnswered: cleanAnswers.length,
+        roomOrder: cleanRoomOrder,
+        answers: cleanAnswers,
+        surveyResponses: cleanSurveyResponses,
+        moveTimeMs: safeMoveTime,
+        events: cleanEvents,
+        samples: cleanSamples,
+        archiveStatus: 'active' as ArchiveStatus,
+        adminNotes: nextNotes.slice(0, 1000),
+        editedBy: cleanEmail,
+        updatedAt: serverTimestamp(),
+      });
+
+      if (accSnap.exists() && accSnap.data().submissionId === subId) {
+        batch.update(doc(db, ACCOUNTS_COLLECTION, account.accountKey), {
+          postCompleted: true,
+          archiveStatus: 'active' as ArchiveStatus,
+          character: avatar,
+          updatedAt: serverTimestamp(),
+        });
+      }
+    } else {
+      const targetAccountKey =
+        accSnap.exists() && accSnap.data().submissionId !== subId
+          ? await computeParticipantAccountKey(`${account.demographics.name}__${subId}`)
+          : account.accountKey;
+      const cleanParticipant =
+        account.participant.replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'PART01';
+      const gender = normalizeGender(account.demographics.gender);
+      const genderOther =
+        gender === 'other'
+          ? (account.demographics.genderOther || 'Unspecified').trim().slice(0, 60)
+          : '';
+      const demographicsPayload = {
+        name: account.demographics.name.trim().slice(0, 80) || 'Unnamed',
+        age: Math.min(99, Math.max(7, Math.round(account.demographics.age || 18))),
+        gender,
+        genderOther,
+        section: (account.demographics.section || 'Unspecified').trim().slice(0, 60),
+        consented: true,
+        consentTimestamp: (
+          account.demographics.consentTimestamp || new Date().toISOString()
+        ).slice(0, 40),
+      };
+
+      if (accSnap.exists() && accSnap.data().submissionId === subId) {
+        batch.update(doc(db, ACCOUNTS_COLLECTION, targetAccountKey), {
+          postCompleted: true,
+          archiveStatus: 'active' as ArchiveStatus,
+          character: avatar,
+          updatedAt: serverTimestamp(),
+        });
+      } else {
+        batch.set(doc(db, ACCOUNTS_COLLECTION, targetAccountKey), {
+          accountKey: targetAccountKey,
+          participant: cleanParticipant,
+          submissionId: subId,
+          demographics: demographicsPayload,
+          character: avatar,
+          preScorePercent: Math.min(100, Math.max(0, Math.round(account.preScorePercent || 0))),
+          preAnsweredCount: 20,
+          preDurationMs: Math.min(7200000, Math.max(0, Math.round(account.preDurationMs || 0))),
+          postCompleted: true,
+          archiveStatus: 'active' as ArchiveStatus,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        });
+      }
+
+      batch.set(doc(db, COLLECTION_NAME, subId), {
+        accountKey: targetAccountKey,
+        stageStatus: 'completed' as SubmissionStageStatus,
+        participant: cleanParticipant,
+        demographics: demographicsPayload,
+        character: avatar,
+        durationMs: safeDuration,
+        preDurationMs: Math.min(7200000, Math.max(0, Math.round(account.preDurationMs || 0))),
+        surveyDurationMs: cleanSurveyDuration,
+        totalAnswered: cleanAnswers.length,
+        roomOrder: cleanRoomOrder,
+        preAnswers: (result.preAnswers ?? []).slice(0, 20),
+        answers: cleanAnswers,
+        surveyResponses: cleanSurveyResponses,
+        moveTimeMs: safeMoveTime,
+        events: cleanEvents,
+        samples: cleanSamples,
+        archiveStatus: 'active' as ArchiveStatus,
+        adminNotes: 'Recovered complete record by Admin from local device sync queue.',
+        editedBy: cleanEmail,
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+    }
+
+    await batch.commit();
+    return 'synced';
+  } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, path);
   }
 }
 

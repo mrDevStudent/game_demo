@@ -36,6 +36,7 @@ import {
 import { calculateAreaFeedbackResults } from '../data/areaFeedback';
 import { AreaFeedbackCard } from './AreaFeedbackCard';
 import {
+  adminRecoverQueuedItem,
   checkIsAdminUser,
   setActiveSimulationStage,
   setLockedSectionsConfig,
@@ -69,6 +70,8 @@ import {
 import {
   loadPendingSyncQueue,
   PendingSyncItem,
+  removePendingSyncItem,
+  updatePendingSyncItemError,
 } from '../services/offlineSafetyNet';
 import {
   buildArchiveCohortCsv,
@@ -88,6 +91,7 @@ interface AdminDashboardProps {
     remainingCount: number;
     lastError: string | null;
   }>;
+  onPendingQueueChanged?: () => void;
   onClose: () => void;
 }
 
@@ -105,6 +109,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   stageModeMeta,
   pendingSyncCount = 0,
   onFlushPendingSync,
+  onPendingQueueChanged,
   onClose,
 }) => {
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -528,27 +533,97 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     );
   };
 
+  const extractReadableError = (err: unknown): string => {
+    const raw = err instanceof Error ? err.message : String(err);
+    try {
+      const parsed = JSON.parse(raw) as { error?: string; path?: string };
+      if (parsed && typeof parsed.error === 'string') {
+        return parsed.path ? `${parsed.error} (${parsed.path})` : parsed.error;
+      }
+    } catch {
+      // Not JSON-wrapped
+    }
+    return raw;
+  };
+
   const handleAdminFlushQueue = async () => {
-    if (!onFlushPendingSync || flushingLocalQueue) return;
+    if (flushingLocalQueue) return;
     setFlushingLocalQueue(true);
     setLocalQueueStatus(null);
     try {
-      const res = await onFlushPendingSync();
-      setLocalQueueItems(loadPendingSyncQueue());
-      if (res.remainingCount === 0) {
+      let syncedTotal = 0;
+      let latestErr: string | null = null;
+      if (onFlushPendingSync) {
+        const res = await onFlushPendingSync();
+        syncedTotal += res.syncedCount;
+        latestErr = res.lastError;
+      }
+
+      const stillQueued = loadPendingSyncQueue();
+      if (stillQueued.length > 0 && authUser?.email) {
+        let adminRecovered = 0;
+        for (const item of stillQueued) {
+          try {
+            await adminRecoverQueuedItem(item, authUser.email);
+            removePendingSyncItem(item.id);
+            adminRecovered += 1;
+          } catch (err) {
+            const msg = extractReadableError(err);
+            latestErr = msg;
+            updatePendingSyncItemError(item.id, msg);
+          }
+        }
+        syncedTotal += adminRecovered;
+      }
+
+      const remaining = loadPendingSyncQueue();
+      setLocalQueueItems(remaining);
+      onPendingQueueChanged?.();
+      if (remaining.length === 0) {
         setLocalQueueStatus(
-          res.syncedCount > 0
-            ? `Synced ${res.syncedCount} queued submission${res.syncedCount > 1 ? 's' : ''} to cloud.`
+          syncedTotal > 0
+            ? `Synced ${syncedTotal} queued submission${syncedTotal > 1 ? 's' : ''} to cloud.`
             : 'Local sync queue is now empty.'
         );
       } else {
         setLocalQueueStatus(
-          `${res.syncedCount} synced, ${res.remainingCount} still queued${res.lastError ? ` · Error: ${res.lastError}` : ''}.`
+          `${syncedTotal} synced, ${remaining.length} still queued${latestErr ? ` · Error: ${latestErr}` : ''}.`
         );
       }
     } finally {
       setFlushingLocalQueue(false);
     }
+  };
+
+  const handleAdminRecoverSingleItem = async (item: PendingSyncItem) => {
+    if (!authUser?.email || flushingLocalQueue) return;
+    setFlushingLocalQueue(true);
+    setLocalQueueStatus(null);
+    try {
+      const outcome = await adminRecoverQueuedItem(item, authUser.email);
+      removePendingSyncItem(item.id);
+      setLocalQueueItems(loadPendingSyncQueue());
+      onPendingQueueChanged?.();
+      setLocalQueueStatus(
+        outcome === 'already_saved'
+          ? 'Confirmed already saved in cloud archive and cleared from local queue.'
+          : 'Recovered and saved submission to cloud archive.'
+      );
+    } catch (err) {
+      const msg = extractReadableError(err);
+      updatePendingSyncItemError(item.id, msg);
+      setLocalQueueItems(loadPendingSyncQueue());
+      setLocalQueueStatus(`Recovery failed: ${msg}`);
+    } finally {
+      setFlushingLocalQueue(false);
+    }
+  };
+
+  const handleDismissQueuedItem = (id: string) => {
+    removePendingSyncItem(id);
+    setLocalQueueItems(loadPendingSyncQueue());
+    onPendingQueueChanged?.();
+    setLocalQueueStatus('Removed item from this browser’s local queue.');
   };
 
   const handleDownloadLocalQueueBackup = () => {
@@ -937,7 +1012,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     {localQueueStatus}
                   </p>
                 )}
-                <div className="flex flex-wrap gap-1.5">
+                <div className="flex flex-wrap gap-2">
                   {localQueueItems.map((qItem) => {
                     const name =
                       qItem.kind === 'pre'
@@ -947,21 +1022,65 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       qItem.kind === 'pre'
                         ? qItem.payload.participant
                         : qItem.result.participant || qItem.account.participant;
+                    const subId =
+                      qItem.kind === 'pre'
+                        ? qItem.payload.submissionId
+                        : qItem.account.submissionId;
+                    const exactServerMatch = records.find((r) => r.id === subId);
+                    const nameServerMatch = !exactServerMatch
+                      ? records.find(
+                          (r) =>
+                            r.demographics.name.trim().toLowerCase() ===
+                            name.trim().toLowerCase()
+                        )
+                      : undefined;
+                    const serverHint = exactServerMatch
+                      ? exactServerMatch.stageStatus === 'completed'
+                        ? 'In Cloud: Pre+Post Done'
+                        : 'In Cloud: Pre Only (Post Pending)'
+                      : nameServerMatch
+                        ? `In Cloud: Name registered (${nameServerMatch.participant})`
+                        : 'Not yet in cloud';
                     return (
                       <div
                         key={qItem.id}
-                        className="rounded-lg bg-white/90 dark:bg-[#0D1B3E] border border-amber-200 dark:border-amber-500/30 px-2.5 py-1 text-[11px] text-slate-800 dark:text-slate-100"
+                        className="rounded-lg bg-white/90 dark:bg-[#0D1B3E] border border-amber-200 dark:border-amber-500/30 px-2.5 py-1.5 text-[11px] text-slate-800 dark:text-slate-100 space-y-1 max-w-sm"
                       >
-                        <span className="font-mono-tabular font-bold text-[#6D28D9] dark:text-violet-300">
-                          {code}
-                        </span>{' '}
-                        · <span className="font-semibold">{name || 'Participant'}</span> (
-                        {qItem.kind === 'pre' ? 'Pre-Sim' : 'Post-Sim + Survey'})
+                        <div className="flex items-center justify-between gap-2">
+                          <div>
+                            <span className="font-mono-tabular font-bold text-[#6D28D9] dark:text-violet-300">
+                              {code}
+                            </span>{' '}
+                            · <span className="font-semibold">{name || 'Participant'}</span> (
+                            {qItem.kind === 'pre' ? 'Pre-Sim' : 'Post-Sim + Survey'})
+                          </div>
+                        </div>
+                        <div className="text-[10px] font-medium text-slate-500 dark:text-slate-300">
+                          {serverHint}
+                        </div>
                         {qItem.lastError && (
-                          <span className="block text-[10px] text-rose-700 dark:text-rose-300">
+                          <span className="block text-[10px] text-rose-700 dark:text-rose-300 break-all">
                             {qItem.lastError}
                           </span>
                         )}
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                          <button
+                            type="button"
+                            disabled={flushingLocalQueue}
+                            onClick={() => void handleAdminRecoverSingleItem(qItem)}
+                            className="rounded border border-emerald-300 dark:border-emerald-500/50 bg-emerald-50 dark:bg-emerald-950/50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 disabled:opacity-60"
+                          >
+                            Force Sync (Admin)
+                          </button>
+                          <button
+                            type="button"
+                            disabled={flushingLocalQueue}
+                            onClick={() => handleDismissQueuedItem(qItem.id)}
+                            className="rounded border border-slate-300 dark:border-[#2A4078] bg-slate-50 dark:bg-[#162856] px-2 py-0.5 text-[10px] font-semibold text-slate-600 dark:text-slate-300 hover:bg-slate-100 disabled:opacity-60"
+                          >
+                            Dismiss
+                          </button>
+                        </div>
                       </div>
                     );
                   })}
