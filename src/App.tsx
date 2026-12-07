@@ -30,42 +30,40 @@ import {
   computeParticipantAccountKey,
   listParticipantAccounts,
   lookupParticipantAccount,
-  markCloudRecoveryResolved,
-  reportPendingSyncItemToCloud,
+  lookupSessionProgress,
+  recordActivityLog,
   savePostSimulationForAccount,
   savePreSimulationAccount,
   SimulationModeMeta,
   subscribeSimulationMode,
+  upsertSessionProgress,
   wakeFirestoreNetwork,
 } from './services/firebaseArchive';
 import {
   CanvasProgressSnapshot,
+  clearLegacySyncStorage,
   clearRecoverySnapshot,
-  enqueuePendingSync,
   hasResumableProgress,
-  isPendingSyncItemDueForAutoRetry,
   loadCachedAccounts,
   loadCachedLockedSections,
   loadCachedStageMode,
-  loadPendingSyncQueue,
   loadRecoverySnapshot,
-  mergeAccounts,
   removeCachedAccount,
-  removePendingSyncItem,
   replaceCachedAccounts,
   saveCachedLockedSections,
   saveCachedStageMode,
   saveRecoverySnapshot,
   SessionRecoverySnapshot,
-  updatePendingSyncItemError,
   upsertCachedAccount,
 } from './services/offlineSafetyNet';
 import { soundEngine } from './audio/soundEngine';
 import {
+  calculatePostScorePercent,
   calculatePreScorePercent,
   TOTAL_PRE_QUESTIONS,
   TOTAL_QUESTIONNAIRES,
 } from './data/questionnaires';
+import { calculatePart4Mean } from './data/part4Survey';
 import {
   AvatarGender,
   CampusMode,
@@ -81,6 +79,7 @@ import {
   QuestResult,
   RoomId,
   RoomProgress,
+  SessionProgressRecord,
   SimPhase,
   SimulationStage,
 } from './types';
@@ -90,8 +89,31 @@ function generateParticipantCode(): string {
   return Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
 }
 
+function emptyRoomAnswers(): Record<RoomId, QuestionnaireAnswer[]> {
+  return {
+    classroom: [],
+    library: [],
+    canteen: [],
+    principal: [],
+  };
+}
+
+function groupAnswersByRoom(answers: QuestionnaireAnswer[]): Record<RoomId, QuestionnaireAnswer[]> {
+  const grouped = emptyRoomAnswers();
+  for (const ans of answers) {
+    if (
+      ans.roomId === 'classroom' ||
+      ans.roomId === 'library' ||
+      ans.roomId === 'canteen' ||
+      ans.roomId === 'principal'
+    ) {
+      grouped[ans.roomId].push(ans);
+    }
+  }
+  return grouped;
+}
+
 const ARCHIVE_TIMEOUT_MS = 30000;
-const BACKGROUND_SYNC_TIMEOUT_MS = 30000;
 
 class ArchiveTimeoutError extends Error {
   constructor() {
@@ -170,9 +192,7 @@ export default function App() {
     completedAreasCount: number;
     isFinalArea: boolean;
   } | null>(null);
-  const [archiveState, setArchiveState] = useState<'saving' | 'saved' | 'offline_queued' | 'error'>(
-    'saving'
-  );
+  const [archiveState, setArchiveState] = useState<'saving' | 'saved' | 'error'>('saving');
   const [archiveError, setArchiveError] = useState<string | null>(null);
   const [archiveConfirmed, setArchiveConfirmed] = useState(false);
   const [adminOpen, setAdminOpen] = useState(false);
@@ -180,11 +200,6 @@ export default function App() {
   const [isOnline, setIsOnline] = useState<boolean>(() =>
     typeof navigator !== 'undefined' ? navigator.onLine : true
   );
-  const [pendingSyncCount, setPendingSyncCount] = useState<number>(
-    () => loadPendingSyncQueue().length
-  );
-  const [syncingQueue, setSyncingQueue] = useState(false);
-  const [lastSyncError, setLastSyncError] = useState<string | null>(null);
   const [recoveryPrompt, setRecoveryPrompt] = useState<{
     mode: 'startup_recovery' | 'connection_interrupted';
     snapshot: SessionRecoverySnapshot;
@@ -239,8 +254,12 @@ export default function App() {
   }>({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
   const wasOfflineDuringSessionRef = useRef(false);
   const archiveConfirmedRef = useRef(false);
-  const flushingSyncRef = useRef(false);
-  const pendingCloudMirrorRef = useRef<Promise<unknown> | null>(null);
+  const preSessionIdentityRef = useRef<{
+    accountKey: string;
+    participant: string;
+    submissionId: string;
+  } | null>(null);
+  const part4CloudSaveTimerRef = useRef<number | null>(null);
   const submitAnswerRef = useRef<
     ((option: OptionLetter, responseTimeMsOverride?: number) => void) | null
   >(null);
@@ -341,6 +360,10 @@ export default function App() {
     return unsub;
   }, []);
 
+  useEffect(() => {
+    clearLegacySyncStorage();
+  }, []);
+
   const buildCurrentSnapshot = useCallback((): SessionRecoverySnapshot => {
     return {
       version: 1,
@@ -350,6 +373,8 @@ export default function App() {
       selectedAvatar,
       demographics,
       activeAccount,
+      preParticipantCode: preSessionIdentityRef.current?.participant,
+      preSubmissionId: preSessionIdentityRef.current?.submissionId,
       preAnswers,
       preDurationMs,
       preResult,
@@ -382,180 +407,6 @@ export default function App() {
     saveRecoverySnapshot(buildCurrentSnapshot());
   }, [activeAccount, archiveConfirmed, buildCurrentSnapshot, demographics, phase, preResult, result]);
 
-  const flushPendingSyncQueue = useCallback(async (forceAll = false): Promise<{
-    syncedCount: number;
-    remainingCount: number;
-    lastError: string | null;
-  }> => {
-    const initialQueue = loadPendingSyncQueue();
-    if (initialQueue.length === 0) {
-      setPendingSyncCount(0);
-      setLastSyncError(null);
-      return { syncedCount: 0, remainingCount: 0, lastError: null };
-    }
-    if (flushingSyncRef.current) {
-      return {
-        syncedCount: 0,
-        remainingCount: initialQueue.length,
-        lastError: lastSyncError,
-      };
-    }
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      return {
-        syncedCount: 0,
-        remainingCount: initialQueue.length,
-        lastError: 'Device appears offline.',
-      };
-    }
-
-    const now = Date.now();
-    const dueQueue = forceAll
-      ? initialQueue
-      : initialQueue.filter((item) => isPendingSyncItemDueForAutoRetry(item, now));
-    if (dueQueue.length === 0) {
-      return {
-        syncedCount: 0,
-        remainingCount: initialQueue.length,
-        lastError: lastSyncError,
-      };
-    }
-
-    flushingSyncRef.current = true;
-    setSyncingQueue(true);
-    let syncedCount = 0;
-    let latestErr: string | null = null;
-    const syncedIds = new Set<string>();
-    try {
-      await wakeFirestoreNetwork();
-      for (const item of dueQueue) {
-        const writePromise: Promise<unknown> =
-          item.kind === 'pre'
-            ? savePreSimulationAccount(item.payload, { quiet: !forceAll })
-            : savePostSimulationForAccount(item.result, item.account, { quiet: !forceAll });
-        try {
-          await withArchiveTimeout(writePromise, BACKGROUND_SYNC_TIMEOUT_MS);
-          removePendingSyncItem(item.id);
-          if (item.kind === 'post') {
-            upsertCachedAccount({
-              ...item.account,
-              character: item.result.character,
-              postCompleted: true,
-              updatedAtMs: Date.now(),
-            });
-          }
-          void markCloudRecoveryResolved(
-            item.kind === 'pre'
-              ? item.payload.submissionId
-              : item.account.submissionId || item.id,
-            item.kind,
-            'resolved'
-          );
-          syncedIds.add(item.id);
-          syncedCount += 1;
-        } catch (err) {
-          const msg =
-            err instanceof ArchiveTimeoutError
-              ? 'Upload timed out waiting for server response.'
-              : formatArchiveError(err);
-          latestErr = msg;
-          const prevErr = item.lastError ?? '';
-          updatePendingSyncItemError(item.id, msg);
-          if (msg !== prevErr || forceAll) {
-            pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
-              ...item,
-              lastError: msg,
-              lastAttemptAtMs: Date.now(),
-            });
-          }
-          if (err instanceof ArchiveTimeoutError) {
-            void writePromise
-              .then(() => {
-                removePendingSyncItem(item.id);
-                if (item.kind === 'post') {
-                  upsertCachedAccount({
-                    ...item.account,
-                    character: item.result.character,
-                    postCompleted: true,
-                    updatedAtMs: Date.now(),
-                  });
-                }
-                void markCloudRecoveryResolved(
-                  item.kind === 'pre'
-                    ? item.payload.submissionId
-                    : item.account.submissionId || item.id,
-                  item.kind,
-                  'resolved'
-                );
-                setPendingSyncCount(loadPendingSyncQueue().length);
-              })
-              .catch((lateErr) => {
-                const lateMsg = formatArchiveError(lateErr);
-                updatePendingSyncItemError(item.id, lateMsg);
-                pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
-                  ...item,
-                  lastError: lateMsg,
-                  lastAttemptAtMs: Date.now(),
-                });
-              });
-          }
-        }
-      }
-      const remaining = loadPendingSyncQueue();
-      setPendingSyncCount(remaining.length);
-      setLastSyncError(remaining.length === 0 ? null : latestErr);
-      if (syncedCount > 0) {
-        if (
-          (preResult && syncedIds.has(preResult.submissionId)) ||
-          (result &&
-            syncedIds.has(
-              result.submissionId ??
-                activeAccount?.submissionId ??
-                `post_${activeAccount?.accountKey ?? result.participant}`
-            ))
-        ) {
-          archiveConfirmedRef.current = true;
-          setArchiveConfirmed(true);
-          setArchiveState('saved');
-          setArchiveError(null);
-        }
-        showToast(
-          `Connection restored · Synced ${syncedCount} offline record${syncedCount > 1 ? 's' : ''}`
-        );
-      }
-      return {
-        syncedCount,
-        remainingCount: remaining.length,
-        lastError: remaining.length === 0 ? null : latestErr,
-      };
-    } finally {
-      flushingSyncRef.current = false;
-      setSyncingQueue(false);
-    }
-  }, [activeAccount?.accountKey, activeAccount?.submissionId, lastSyncError, preResult, result, showToast]);
-
-  useEffect(() => {
-    if (typeof navigator === 'undefined' || navigator.onLine) {
-      void flushPendingSyncQueue(false);
-    }
-  }, [flushPendingSyncQueue]);
-
-  useEffect(() => {
-    if (pendingSyncCount === 0 || !isOnline) return;
-    const interval = window.setInterval(() => {
-      void flushPendingSyncQueue(false);
-    }, 15000);
-    const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void flushPendingSyncQueue(false);
-      }
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    return () => {
-      window.clearInterval(interval);
-      document.removeEventListener('visibilitychange', onVisibility);
-    };
-  }, [flushPendingSyncQueue, isOnline, pendingSyncCount]);
-
   useEffect(() => {
     const onOffline = () => {
       setIsOnline(false);
@@ -573,7 +424,7 @@ export default function App() {
 
     const onOnline = () => {
       setIsOnline(true);
-      void flushPendingSyncQueue(true);
+      void wakeFirestoreNetwork();
       if (phase !== 'landing' && wasOfflineDuringSessionRef.current) {
         showToast('Internet restored · Participant progress preserved');
       }
@@ -585,7 +436,7 @@ export default function App() {
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
     };
-  }, [buildCurrentSnapshot, flushPendingSyncQueue, phase, showToast]);
+  }, [buildCurrentSnapshot, phase, showToast]);
 
   useEffect(() => {
     const onFullscreenChange = () => {
@@ -679,52 +530,247 @@ export default function App() {
     setSelectedAvatar(avatar);
   }, []);
 
-  const handleDemographicsSubmit = useCallback((data: DemographicsData) => {
-    soundEngine.playSfx('click');
-    soundEngine.startMusic();
-    canvasProgressRef.current = null;
-    restoreProgressRef.current = null;
-    part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
-    setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
-    wasOfflineDuringSessionRef.current = false;
-    archiveConfirmedRef.current = false;
-    setArchiveConfirmed(false);
-    setCompletedAreaFeedback(null);
-    setActiveAccount(null);
-    setPreResult(null);
-    setDemographics(data);
-    setSelectedAvatar(data.avatar);
-    setPhase('pre_briefing');
-  }, []);
+  const ensurePreSessionIdentity = useCallback(
+    async (name: string) => {
+      if (preSessionIdentityRef.current) {
+        return preSessionIdentityRef.current;
+      }
+      const participant = generateParticipantCode();
+      const submissionId = `${participant}_${Date.now()}`;
+      const accountKey = await computeParticipantAccountKey(name);
+      const next = { accountKey, participant, submissionId };
+      preSessionIdentityRef.current = next;
+      return next;
+    },
+    []
+  );
 
-  const handleResumePostAccount = useCallback((account: ParticipantAccount) => {
-    soundEngine.playSfx('click');
-    soundEngine.startMusic();
-    canvasProgressRef.current = null;
-    restoreProgressRef.current = null;
-    part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
-    setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
-    wasOfflineDuringSessionRef.current = false;
-    archiveConfirmedRef.current = false;
-    setArchiveConfirmed(false);
-    setCompletedAreaFeedback(null);
-    setActiveAccount(account);
-    setPreAnswers([]);
-    setPreDurationMs(account.preDurationMs);
-    setDemographics({
-      ...account.demographics,
-      avatar: account.character,
-    });
-    setSelectedAvatar(account.character);
-    setPhase('post_briefing');
-  }, []);
+  const handleDemographicsSubmit = useCallback(
+    async (data: DemographicsData) => {
+      soundEngine.playSfx('click');
+      soundEngine.startMusic();
+      canvasProgressRef.current = null;
+      restoreProgressRef.current = null;
+      part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
+      setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
+      wasOfflineDuringSessionRef.current = false;
+      archiveConfirmedRef.current = false;
+      setArchiveConfirmed(false);
+      setCompletedAreaFeedback(null);
+      setActiveAccount(null);
+      setPreResult(null);
+      preSessionIdentityRef.current = null;
+      void ensurePreSessionIdentity(data.name);
+      setDemographics(data);
+      setSelectedAvatar(data.avatar);
+      setPhase('pre_briefing');
+    },
+    [ensurePreSessionIdentity]
+  );
+
+  const handleResumeInProgressPre = useCallback(
+    (progress: SessionProgressRecord) => {
+      soundEngine.playSfx('click');
+      soundEngine.startMusic();
+      const participant = progress.participant || generateParticipantCode();
+      const submissionId = progress.submissionId || `${participant}_${Date.now()}`;
+      preSessionIdentityRef.current = {
+        accountKey: progress.accountKey,
+        participant,
+        submissionId,
+      };
+      const restoredSnapshot: CanvasProgressSnapshot = {
+        stage: 'pre',
+        answeredByRoom: progress.answeredByRoom,
+        roomOrder: progress.roomOrder,
+        elapsedMs: progress.elapsedMs,
+        moveTimeMs: progress.moveTimeMs,
+        events: [],
+        samples: [],
+      };
+      canvasProgressRef.current = restoredSnapshot;
+      restoreProgressRef.current = restoredSnapshot;
+      part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
+      setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
+      wasOfflineDuringSessionRef.current = false;
+      archiveConfirmedRef.current = false;
+      setArchiveConfirmed(false);
+      setCompletedAreaFeedback(null);
+      setActiveAccount(null);
+      setPreResult(null);
+      setDemographics({
+        ...progress.demographics,
+        avatar: progress.character,
+      });
+      setSelectedAvatar(progress.character);
+      setElapsedMs(progress.elapsedMs);
+      setPhase('pre_playing');
+
+      void recordActivityLog({
+        eventType: 'entered_pre',
+        accountKey: progress.accountKey,
+        participant,
+        name: progress.demographics.name,
+        section: progress.demographics.section,
+        stage: 'pre',
+        answeredCount: progress.answeredCount,
+        submissionId,
+        detail: `Resumed Pre-Simulation (${progress.answeredCount}/20 answered · ${Math.max(0, 20 - progress.answeredCount)} left)`,
+      });
+
+      const left = Math.max(0, 20 - progress.answeredCount);
+      showToast(`Resumed Pre-Simulation (${left} question${left === 1 ? '' : 's'} left)`);
+    },
+    [showToast]
+  );
+
+  const handleResumePostAccount = useCallback(
+    (account: ParticipantAccount, progress?: SessionProgressRecord | null) => {
+      soundEngine.playSfx('click');
+      soundEngine.startMusic();
+      canvasProgressRef.current = null;
+      restoreProgressRef.current = null;
+      part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
+      setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
+      wasOfflineDuringSessionRef.current = false;
+      archiveConfirmedRef.current = false;
+      setArchiveConfirmed(false);
+      setCompletedAreaFeedback(null);
+      setActiveAccount(account);
+      setPreAnswers([]);
+      setPreDurationMs(account.preDurationMs);
+      setDemographics({
+        ...account.demographics,
+        avatar: account.character,
+      });
+      setSelectedAvatar(account.character);
+
+      if (progress && progress.stage === 'survey') {
+        const allPostAnswers = [
+          ...(progress.answeredByRoom.classroom ?? []),
+          ...(progress.answeredByRoom.library ?? []),
+          ...(progress.answeredByRoom.canteen ?? []),
+          ...(progress.answeredByRoom.principal ?? []),
+        ].sort((a, b) => a.answeredAtMs - b.answeredAtMs);
+
+        if (allPostAnswers.length >= 20) {
+          const mergedResult: QuestResult = {
+            accountKey: account.accountKey,
+            submissionId: account.submissionId,
+            stageStatus: 'completed',
+            participant: account.participant,
+            demographics: account.demographics,
+            character: account.character,
+            durationMs: progress.elapsedMs,
+            preDurationMs: account.preDurationMs,
+            totalAnswered: allPostAnswers.length,
+            roomOrder: progress.roomOrder,
+            preAnswers: [],
+            answers: allPostAnswers.slice(0, 20),
+            moveTimeMs: progress.moveTimeMs,
+            events: [],
+            samples: [],
+            preScorePercentOverride: account.preScorePercent,
+            preAnsweredCountOverride: account.preAnsweredCount,
+          };
+          const restoredDraft = {
+            ratings: progress.part4Ratings ?? {},
+            sectionIndex: progress.part4SectionIndex ?? 0,
+            elapsedMs: progress.part4ElapsedMs ?? 0,
+          };
+          part4DraftRef.current = restoredDraft;
+          setPart4InitialDraft(restoredDraft);
+          setPendingPostResult(mergedResult);
+          setPhase('part4_survey');
+
+          const ratedCount = Object.keys(restoredDraft.ratings).length;
+          void recordActivityLog({
+            eventType: 'entered_survey',
+            accountKey: account.accountKey,
+            participant: account.participant,
+            name: account.demographics.name,
+            section: account.demographics.section,
+            stage: 'post',
+            answeredCount: 20,
+            scorePercent: calculatePostScorePercent(mergedResult.answers),
+            submissionId: account.submissionId,
+            detail: `Resumed Part IV Survey (${ratedCount}/20 rated · ${Math.max(0, 20 - ratedCount)} left)`,
+          });
+          showToast(`Resumed Part IV Survey (${Math.max(0, 20 - ratedCount)} items left)`);
+          return;
+        }
+      }
+
+      if (progress && progress.stage === 'post' && progress.answeredCount > 0 && progress.answeredCount < 20) {
+        const restoredSnapshot: CanvasProgressSnapshot = {
+          stage: 'post',
+          answeredByRoom: progress.answeredByRoom,
+          roomOrder: progress.roomOrder,
+          elapsedMs: progress.elapsedMs,
+          moveTimeMs: progress.moveTimeMs,
+          events: [],
+          samples: [],
+        };
+        canvasProgressRef.current = restoredSnapshot;
+        restoreProgressRef.current = restoredSnapshot;
+        setElapsedMs(progress.elapsedMs);
+        setPhase('post_playing');
+
+        void recordActivityLog({
+          eventType: 'entered_post',
+          accountKey: account.accountKey,
+          participant: account.participant,
+          name: account.demographics.name,
+          section: account.demographics.section,
+          stage: 'post',
+          answeredCount: progress.answeredCount,
+          submissionId: account.submissionId,
+          detail: `Resumed Post-Simulation (${progress.answeredCount}/20 answered · ${Math.max(0, 20 - progress.answeredCount)} left)`,
+        });
+        const left = Math.max(0, 20 - progress.answeredCount);
+        showToast(`Resumed Post-Simulation (${left} question${left === 1 ? '' : 's'} left)`);
+        return;
+      }
+
+      setPhase('post_briefing');
+    },
+    [showToast]
+  );
 
   const handleBeginPreSim = useCallback(() => {
     soundEngine.playSfx('click');
     soundEngine.startMusic();
     setElapsedMs(0);
     setPhase('pre_playing');
-  }, []);
+
+    const demo = demographics;
+    if (!demo) return;
+    void ensurePreSessionIdentity(demo.name).then((identity) => {
+      void upsertSessionProgress({
+        accountKey: identity.accountKey,
+        stage: 'pre',
+        participant: identity.participant,
+        submissionId: identity.submissionId,
+        demographics: demo,
+        character: selectedAvatar,
+        answeredByRoom: emptyRoomAnswers(),
+        roomOrder: [],
+        elapsedMs: 0,
+        moveTimeMs: 0,
+      });
+      void recordActivityLog({
+        eventType: 'entered_pre',
+        accountKey: identity.accountKey,
+        participant: identity.participant,
+        name: demo.name,
+        section: demo.section,
+        stage: 'pre',
+        answeredCount: 0,
+        submissionId: identity.submissionId,
+        detail: 'Entered Pre-Simulation (0/20 answered)',
+      });
+    });
+  }, [demographics, ensurePreSessionIdentity, selectedAvatar]);
 
   const persistPreSimulation = useCallback(async (payload: PreSimulationResult): Promise<boolean> => {
     upsertCachedAccount({
@@ -741,89 +787,33 @@ export default function App() {
       updatedAtMs: Date.now(),
     });
 
-    enqueuePendingSync({
-      id: payload.submissionId,
-      kind: 'pre',
-      createdAtMs: Date.now(),
-      payload,
-    });
-    setPendingSyncCount(loadPendingSyncQueue().length);
-
     archiveConfirmedRef.current = false;
     setArchiveConfirmed(false);
     setArchiveState('saving');
     setArchiveError(null);
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setArchiveState('offline_queued');
+      setArchiveState('error');
+      setArchiveError('Device is offline. Reconnect and tap Retry.');
       return false;
     }
 
     void wakeFirestoreNetwork();
-    const writePromise = savePreSimulationAccount(payload);
 
     try {
-      await withArchiveTimeout(writePromise, ARCHIVE_TIMEOUT_MS);
-      removePendingSyncItem(payload.submissionId);
-      void markCloudRecoveryResolved(payload.submissionId, 'pre', 'resolved');
-      setPendingSyncCount(loadPendingSyncQueue().length);
+      await withArchiveTimeout(savePreSimulationAccount(payload), ARCHIVE_TIMEOUT_MS);
       archiveConfirmedRef.current = true;
       setArchiveConfirmed(true);
       setArchiveState('saved');
       setArchiveError(null);
       return true;
     } catch (err) {
-      const queuedAtMs = Date.now();
-      setPendingSyncCount(loadPendingSyncQueue().length);
-      setArchiveState('offline_queued');
-      if (err instanceof ArchiveTimeoutError) {
-        const timeoutMsg = 'Upload timed out waiting for server response.';
-        updatePendingSyncItemError(payload.submissionId, timeoutMsg);
-        pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
-          id: payload.submissionId,
-          kind: 'pre',
-          createdAtMs: queuedAtMs,
-          payload,
-          lastError: timeoutMsg,
-          lastAttemptAtMs: queuedAtMs,
-        });
-        setArchiveError(timeoutMsg);
-        void writePromise
-          .then(() => {
-            removePendingSyncItem(payload.submissionId);
-            void markCloudRecoveryResolved(payload.submissionId, 'pre', 'resolved');
-            setPendingSyncCount(loadPendingSyncQueue().length);
-            archiveConfirmedRef.current = true;
-            setArchiveConfirmed(true);
-            setArchiveState('saved');
-            setArchiveError(null);
-          })
-          .catch((lateErr) => {
-            const lateMsg = formatArchiveError(lateErr);
-            updatePendingSyncItemError(payload.submissionId, lateMsg);
-            pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
-              id: payload.submissionId,
-              kind: 'pre',
-              createdAtMs: queuedAtMs,
-              payload,
-              lastError: lateMsg,
-              lastAttemptAtMs: Date.now(),
-            });
-            setArchiveError(lateMsg);
-          });
-      } else {
-        const msg = formatArchiveError(err);
-        updatePendingSyncItemError(payload.submissionId, msg);
-        pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
-          id: payload.submissionId,
-          kind: 'pre',
-          createdAtMs: queuedAtMs,
-          payload,
-          lastError: msg,
-          lastAttemptAtMs: queuedAtMs,
-        });
-        setArchiveError(msg);
-      }
+      const msg =
+        err instanceof ArchiveTimeoutError
+          ? 'Upload timed out waiting for server response.'
+          : formatArchiveError(err);
+      setArchiveState('error');
+      setArchiveError(msg);
       return false;
     }
   }, []);
@@ -832,6 +822,7 @@ export default function App() {
     async (answers: PreSimulationAnswer[], durationMs: number) => {
       soundEngine.playSfx('complete');
       soundEngine.softenMusic();
+      const lastSnap = canvasProgressRef.current;
       canvasProgressRef.current = null;
       restoreProgressRef.current = null;
       setPreAnswers(answers);
@@ -845,36 +836,65 @@ export default function App() {
         setPhase('landing');
         return;
       }
-      const participantCode = generateParticipantCode();
-      const submissionId = `${participantCode}_${Date.now()}`;
-      const accountKey = await computeParticipantAccountKey(demo.name);
+      const identity = await ensurePreSessionIdentity(demo.name);
+      const participantCode = identity.participant;
+      const submissionId = identity.submissionId;
+      const accountKey = identity.accountKey;
       const preScorePercent = calculatePreScorePercent(answers);
+
+      const cleanDemo = {
+        name: demo.name.trim(),
+        age: demo.age,
+        gender: demo.gender,
+        genderOther: demo.gender === 'other' ? demo.genderOther.trim() : '',
+        section: demo.section,
+        consented: demo.consented,
+        consentTimestamp: demo.consentTimestamp,
+      };
 
       const nextPreResult: PreSimulationResult = {
         accountKey,
         submissionId,
         participant: participantCode,
-        demographics: {
-          name: demo.name.trim(),
-          age: demo.age,
-          gender: demo.gender,
-          genderOther: demo.gender === 'other' ? demo.genderOther.trim() : '',
-          section: demo.section,
-          consented: demo.consented,
-          consentTimestamp: demo.consentTimestamp,
-        },
+        demographics: cleanDemo,
         character: selectedAvatar,
         preDurationMs: durationMs,
         preAnswers: answers,
         preScorePercent,
       };
 
+      void upsertSessionProgress({
+        accountKey,
+        stage: 'pre_completed',
+        participant: participantCode,
+        submissionId,
+        demographics: cleanDemo,
+        character: selectedAvatar,
+        answeredByRoom: lastSnap?.answeredByRoom ?? emptyRoomAnswers(),
+        roomOrder: lastSnap?.roomOrder ?? [],
+        elapsedMs: durationMs,
+        moveTimeMs: lastSnap?.moveTimeMs ?? 0,
+      });
+
+      void recordActivityLog({
+        eventType: 'completed_pre',
+        accountKey,
+        participant: participantCode,
+        name: cleanDemo.name,
+        section: cleanDemo.section,
+        stage: 'pre',
+        answeredCount: answers.length,
+        scorePercent: preScorePercent,
+        submissionId,
+        detail: `Completed Pre-Simulation (${preScorePercent}%, ${answers.length}/20 items)`,
+      });
+
       setPreResult(nextPreResult);
       setActiveAccount({
         accountKey,
         participant: participantCode,
         submissionId,
-        demographics: nextPreResult.demographics,
+        demographics: cleanDemo,
         character: selectedAvatar,
         preScorePercent,
         preAnsweredCount: answers.length,
@@ -884,7 +904,7 @@ export default function App() {
       setPhase('pre_complete');
       void persistPreSimulation(nextPreResult);
     },
-    [demographics, persistPreSimulation, selectedAvatar]
+    [demographics, ensurePreSessionIdentity, persistPreSimulation, selectedAvatar]
   );
 
   const handleBeginQuest = useCallback(() => {
@@ -892,7 +912,34 @@ export default function App() {
     soundEngine.startMusic();
     setElapsedMs(0);
     setPhase('post_playing');
-  }, []);
+
+    const account = activeAccount;
+    const demo = account?.demographics ?? demographics;
+    if (!account || !demo) return;
+    void upsertSessionProgress({
+      accountKey: account.accountKey,
+      stage: 'post',
+      participant: account.participant,
+      submissionId: account.submissionId,
+      demographics: demo,
+      character: selectedAvatar,
+      answeredByRoom: emptyRoomAnswers(),
+      roomOrder: [],
+      elapsedMs: 0,
+      moveTimeMs: 0,
+    });
+    void recordActivityLog({
+      eventType: 'entered_post',
+      accountKey: account.accountKey,
+      participant: account.participant,
+      name: demo.name,
+      section: demo.section,
+      stage: 'post',
+      answeredCount: 0,
+      submissionId: account.submissionId,
+      detail: 'Entered Post-Simulation (0/20 answered)',
+    });
+  }, [activeAccount, demographics, selectedAvatar]);
 
   const handleModeChange = useCallback((mode: CampusMode, roomId: RoomId | null) => {
     setCampusMode(mode);
@@ -921,131 +968,39 @@ export default function App() {
 
   const persistPostResult = useCallback(
     async (questResult: QuestResult, account: ParticipantAccount): Promise<boolean> => {
-      const syncId = account.submissionId || `post_${account.accountKey}`;
-
-      enqueuePendingSync({
-        id: syncId,
-        kind: 'post',
-        createdAtMs: Date.now(),
-        result: questResult,
-        account,
-      });
-      setPendingSyncCount(loadPendingSyncQueue().length);
-
       archiveConfirmedRef.current = false;
       setArchiveConfirmed(false);
       setArchiveState('saving');
       setArchiveError(null);
 
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
-        setArchiveState('offline_queued');
+        setArchiveState('error');
+        setArchiveError('Device is offline. Reconnect and tap Retry Save to Database.');
         return false;
       }
 
       void wakeFirestoreNetwork();
-      const attemptPostSave = async (): Promise<string> => {
-        try {
-          return await savePostSimulationForAccount(questResult, account);
-        } catch (firstErr) {
-          // If Pre-Sim was still queued locally and not yet in Firestore, upload Pre-Sim first and retry Post-Sim automatically
-          const pendingPre = loadPendingSyncQueue().find(
-            (item): item is Extract<typeof item, { kind: 'pre' }> =>
-              item.kind === 'pre' &&
-              (item.payload.accountKey === account.accountKey ||
-                item.payload.submissionId === account.submissionId)
-          );
-          if (pendingPre) {
-            try {
-              await savePreSimulationAccount(pendingPre.payload, { quiet: true });
-              removePendingSyncItem(pendingPre.id);
-              return await savePostSimulationForAccount(questResult, account);
-            } catch {
-              throw firstErr;
-            }
-          }
-          throw firstErr;
-        }
-      };
-
-      const writePromise = attemptPostSave();
 
       try {
-        await withArchiveTimeout(writePromise, ARCHIVE_TIMEOUT_MS);
-        removePendingSyncItem(syncId);
+        await withArchiveTimeout(savePostSimulationForAccount(questResult, account), ARCHIVE_TIMEOUT_MS);
         upsertCachedAccount({
           ...account,
           character: questResult.character,
           postCompleted: true,
           updatedAtMs: Date.now(),
         });
-        void markCloudRecoveryResolved(account.submissionId || syncId, 'post', 'resolved');
-        setPendingSyncCount(loadPendingSyncQueue().length);
         archiveConfirmedRef.current = true;
         setArchiveConfirmed(true);
         setArchiveState('saved');
         setArchiveError(null);
         return true;
       } catch (err) {
-        const queuedAtMs = Date.now();
-        setPendingSyncCount(loadPendingSyncQueue().length);
-        setArchiveState('offline_queued');
-        if (err instanceof ArchiveTimeoutError) {
-          const timeoutMsg = 'Upload timed out waiting for server response.';
-          updatePendingSyncItemError(syncId, timeoutMsg);
-          pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
-            id: syncId,
-            kind: 'post',
-            createdAtMs: queuedAtMs,
-            result: questResult,
-            account,
-            lastError: timeoutMsg,
-            lastAttemptAtMs: queuedAtMs,
-          });
-          setArchiveError(timeoutMsg);
-          void writePromise
-            .then(() => {
-              removePendingSyncItem(syncId);
-              upsertCachedAccount({
-                ...account,
-                character: questResult.character,
-                postCompleted: true,
-                updatedAtMs: Date.now(),
-              });
-              void markCloudRecoveryResolved(account.submissionId || syncId, 'post', 'resolved');
-              setPendingSyncCount(loadPendingSyncQueue().length);
-              archiveConfirmedRef.current = true;
-              setArchiveConfirmed(true);
-              setArchiveState('saved');
-              setArchiveError(null);
-            })
-            .catch((lateErr) => {
-              const lateMsg = formatArchiveError(lateErr);
-              updatePendingSyncItemError(syncId, lateMsg);
-              pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
-                id: syncId,
-                kind: 'post',
-                createdAtMs: queuedAtMs,
-                result: questResult,
-                account,
-                lastError: lateMsg,
-                lastAttemptAtMs: Date.now(),
-              });
-              setArchiveError(lateMsg);
-            });
-        } else {
-          const msg = formatArchiveError(err);
-          updatePendingSyncItemError(syncId, msg);
-          pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
-            id: syncId,
-            kind: 'post',
-            createdAtMs: queuedAtMs,
-            result: questResult,
-            account,
-            lastError: msg,
-            lastAttemptAtMs: queuedAtMs,
-          });
-          setArchiveError(msg);
-        }
+        const msg =
+          err instanceof ArchiveTimeoutError
+            ? 'Upload timed out waiting for server response.'
+            : formatArchiveError(err);
+        setArchiveState('error');
+        setArchiveError(msg);
         return false;
       }
     },
@@ -1075,6 +1030,37 @@ export default function App() {
       };
       setPendingPostResult(mergedResult);
       setPhase('part4_survey');
+
+      if (account) {
+        const postScore = calculatePostScorePercent(mergedResult.answers);
+        void upsertSessionProgress({
+          accountKey: account.accountKey,
+          stage: 'survey',
+          participant: account.participant,
+          submissionId: account.submissionId,
+          demographics: account.demographics,
+          character: mergedResult.character,
+          answeredByRoom: groupAnswersByRoom(mergedResult.answers),
+          roomOrder: mergedResult.roomOrder,
+          elapsedMs: mergedResult.durationMs,
+          moveTimeMs: mergedResult.moveTimeMs,
+          part4Ratings: {},
+          part4SectionIndex: 0,
+          part4ElapsedMs: 0,
+        });
+        void recordActivityLog({
+          eventType: 'entered_survey',
+          accountKey: account.accountKey,
+          participant: account.participant,
+          name: account.demographics.name,
+          section: account.demographics.section,
+          stage: 'post',
+          answeredCount: mergedResult.answers.length,
+          scorePercent: postScore,
+          submissionId: account.submissionId,
+          detail: `Completed Post-Sim Q1–Q20 (${postScore}%) · Entered Part IV Survey`,
+        });
+      }
     },
     [activeAccount, preAnswers, preDurationMs]
   );
@@ -1082,6 +1068,10 @@ export default function App() {
   const handlePart4SurveyComplete = useCallback(
     (surveyResponses: Part4SurveyAnswer[], surveyDurationMs: number) => {
       if (!pendingPostResult) return;
+      if (part4CloudSaveTimerRef.current) {
+        window.clearTimeout(part4CloudSaveTimerRef.current);
+        part4CloudSaveTimerRef.current = null;
+      }
       soundEngine.playSfx('complete');
       soundEngine.softenMusic();
       part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
@@ -1095,40 +1085,47 @@ export default function App() {
       setPendingPostResult(null);
       setResult(finalResult);
       setPhase('complete');
+
+      const postScore = calculatePostScorePercent(finalResult.answers);
+      const surveyMean = calculatePart4Mean(surveyResponses) ?? 0;
+      const finalRatings: Record<string, LikertScore> = {};
+      for (const s of surveyResponses) {
+        finalRatings[s.questionId] = s.rating;
+      }
+
       if (account) {
+        void recordActivityLog({
+          eventType: 'completed_post_survey',
+          accountKey: account.accountKey,
+          participant: account.participant,
+          name: account.demographics.name,
+          section: account.demographics.section,
+          stage: 'post',
+          answeredCount: 20,
+          scorePercent: postScore,
+          surveyMean,
+          submissionId: account.submissionId,
+          detail: `Finished Part IV Survey (Mean ${surveyMean.toFixed(2)}/5) · Post-Sim ${postScore}%`,
+        });
+        void upsertSessionProgress({
+          accountKey: account.accountKey,
+          stage: 'completed',
+          participant: account.participant,
+          submissionId: account.submissionId,
+          demographics: account.demographics,
+          character: finalResult.character,
+          answeredByRoom: groupAnswersByRoom(finalResult.answers),
+          roomOrder: finalResult.roomOrder,
+          elapsedMs: finalResult.durationMs,
+          moveTimeMs: finalResult.moveTimeMs,
+          part4Ratings: finalRatings,
+          part4SectionIndex: 3,
+          part4ElapsedMs: surveyDurationMs,
+        });
         void persistPostResult(finalResult, account);
       } else {
-        const fallbackKey = finalResult.accountKey || '';
-        const fallbackSubId =
-          finalResult.submissionId || `${finalResult.participant}_${Date.now()}`;
-        const fallbackMsg =
-          'Missing participant account reference — queued for Admin Force Sync.';
-        const fallbackAccount: ParticipantAccount = {
-          accountKey: fallbackKey,
-          participant: finalResult.participant,
-          submissionId: fallbackSubId,
-          demographics: finalResult.demographics,
-          character: finalResult.character,
-          preScorePercent:
-            finalResult.preScorePercentOverride ?? calculatePreScorePercent(finalResult.preAnswers),
-          preAnsweredCount: finalResult.preAnsweredCountOverride ?? 20,
-          preDurationMs: finalResult.preDurationMs,
-          postCompleted: false,
-        };
-        const queuedItem = {
-          id: fallbackSubId,
-          kind: 'post' as const,
-          createdAtMs: Date.now(),
-          result: finalResult,
-          account: fallbackAccount,
-          lastError: fallbackMsg,
-          lastAttemptAtMs: Date.now(),
-        };
-        enqueuePendingSync(queuedItem);
-        setPendingSyncCount(loadPendingSyncQueue().length);
-        setArchiveState('offline_queued');
-        setArchiveError(fallbackMsg);
-        pendingCloudMirrorRef.current = reportPendingSyncItemToCloud(queuedItem);
+        setArchiveState('error');
+        setArchiveError('Participant account reference is missing for this session.');
       }
     },
     [activeAccount, pendingPostResult, persistPostResult]
@@ -1136,14 +1133,18 @@ export default function App() {
 
   const resetToLanding = useCallback(() => {
     soundEngine.playSfx('click');
+    if (part4CloudSaveTimerRef.current) {
+      window.clearTimeout(part4CloudSaveTimerRef.current);
+      part4CloudSaveTimerRef.current = null;
+    }
     clearRecoverySnapshot();
     canvasProgressRef.current = null;
     restoreProgressRef.current = null;
+    preSessionIdentityRef.current = null;
     part4DraftRef.current = { ratings: {}, sectionIndex: 0, elapsedMs: 0 };
     setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
     wasOfflineDuringSessionRef.current = false;
     archiveConfirmedRef.current = false;
-    pendingCloudMirrorRef.current = null;
     setArchiveConfirmed(false);
     setCompletedAreaFeedback(null);
     setRecoveryPrompt(null);
@@ -1164,17 +1165,6 @@ export default function App() {
     setPhase('landing');
   }, []);
 
-  const handleEnsureCloudMirrorAndReset = useCallback(async () => {
-    if (!archiveConfirmedRef.current && pendingCloudMirrorRef.current) {
-      try {
-        await withArchiveTimeout(pendingCloudMirrorRef.current, 3500);
-      } catch {
-        // Proceed after brief cloud-mirror flush attempt
-      }
-    }
-    resetToLanding();
-  }, [resetToLanding]);
-
   const handleAreaComplete = useCallback(
     (
       stage: SimulationStage,
@@ -1194,7 +1184,7 @@ export default function App() {
   );
 
   const handleProgressSnapshot = useCallback(
-    (snap: CanvasProgressSnapshot) => {
+    (snap: CanvasProgressSnapshot, immediate?: boolean) => {
       canvasProgressRef.current = snap;
       if (phase === 'pre_playing' || phase === 'post_playing') {
         saveRecoverySnapshot({
@@ -1205,6 +1195,8 @@ export default function App() {
           selectedAvatar,
           demographics,
           activeAccount,
+          preParticipantCode: preSessionIdentityRef.current?.participant,
+          preSubmissionId: preSessionIdentityRef.current?.submissionId,
           preAnswers,
           preDurationMs,
           preResult,
@@ -1217,12 +1209,45 @@ export default function App() {
           wasOfflineDuringSession: wasOfflineDuringSessionRef.current,
           archiveConfirmed: archiveConfirmedRef.current,
         });
+
+        if (immediate) {
+          if (phase === 'pre_playing' && demographics) {
+            void ensurePreSessionIdentity(demographics.name).then((identity) => {
+              void upsertSessionProgress({
+                accountKey: identity.accountKey,
+                stage: 'pre',
+                participant: identity.participant,
+                submissionId: identity.submissionId,
+                demographics,
+                character: selectedAvatar,
+                answeredByRoom: snap.answeredByRoom,
+                roomOrder: snap.roomOrder,
+                elapsedMs: snap.elapsedMs,
+                moveTimeMs: snap.moveTimeMs,
+              });
+            });
+          } else if (phase === 'post_playing' && activeAccount) {
+            void upsertSessionProgress({
+              accountKey: activeAccount.accountKey,
+              stage: 'post',
+              participant: activeAccount.participant,
+              submissionId: activeAccount.submissionId,
+              demographics: activeAccount.demographics,
+              character: selectedAvatar,
+              answeredByRoom: snap.answeredByRoom,
+              roomOrder: snap.roomOrder,
+              elapsedMs: snap.elapsedMs,
+              moveTimeMs: snap.moveTimeMs,
+            });
+          }
+        }
       }
     },
     [
       activeAccount,
       activeStageMode,
       demographics,
+      ensurePreSessionIdentity,
       pendingPostResult,
       phase,
       preAnswers,
@@ -1257,6 +1282,29 @@ export default function App() {
           wasOfflineDuringSession: wasOfflineDuringSessionRef.current,
           archiveConfirmed: archiveConfirmedRef.current,
         });
+
+        if (activeAccount && pendingPostResult) {
+          if (part4CloudSaveTimerRef.current) {
+            window.clearTimeout(part4CloudSaveTimerRef.current);
+          }
+          part4CloudSaveTimerRef.current = window.setTimeout(() => {
+            void upsertSessionProgress({
+              accountKey: activeAccount.accountKey,
+              stage: 'survey',
+              participant: activeAccount.participant,
+              submissionId: activeAccount.submissionId,
+              demographics: activeAccount.demographics,
+              character: pendingPostResult.character,
+              answeredByRoom: groupAnswersByRoom(pendingPostResult.answers),
+              roomOrder: pendingPostResult.roomOrder,
+              elapsedMs: pendingPostResult.durationMs,
+              moveTimeMs: pendingPostResult.moveTimeMs,
+              part4Ratings: ratings,
+              part4SectionIndex: sectionIndex,
+              part4ElapsedMs: draftElapsedMs,
+            });
+          }, 300);
+        }
       }
     },
     [
@@ -1280,7 +1328,6 @@ export default function App() {
     if (!prompt) return;
 
     if (prompt.mode === 'connection_interrupted') {
-      // Live in-memory session was never lost; continue seamlessly
       return;
     }
 
@@ -1297,6 +1344,16 @@ export default function App() {
     setPendingPostResult(snap.pendingPostResult ?? null);
     setResult(snap.result ?? null);
 
+    if (snap.demographics?.name && snap.preParticipantCode && snap.preSubmissionId) {
+      void computeParticipantAccountKey(snap.demographics.name).then((accountKey) => {
+        preSessionIdentityRef.current = {
+          accountKey,
+          participant: snap.preParticipantCode!,
+          submissionId: snap.preSubmissionId!,
+        };
+      });
+    }
+
     const restoredDraft = {
       ratings: snap.part4Ratings ?? {},
       sectionIndex: snap.part4SectionIndex ?? 0,
@@ -1312,8 +1369,7 @@ export default function App() {
     }
 
     if (snap.phase === 'pre_complete' && snap.preResult) {
-      const queued = loadPendingSyncQueue().some((q) => q.id === snap.preResult?.submissionId);
-      if (snap.archiveConfirmed && !queued) {
+      if (snap.archiveConfirmed) {
         archiveConfirmedRef.current = true;
         setArchiveConfirmed(true);
         setArchiveState('saved');
@@ -1321,28 +1377,21 @@ export default function App() {
         void persistPreSimulation(snap.preResult);
       }
     } else if (snap.phase === 'complete' && snap.result) {
-      const syncId =
-        snap.result.submissionId ??
-        snap.activeAccount?.submissionId ??
-        `post_${snap.activeAccount?.accountKey ?? snap.result.participant}`;
-      const queued = loadPendingSyncQueue().some((q) => q.id === syncId);
-      if (snap.archiveConfirmed && !queued) {
+      if (snap.archiveConfirmed) {
         archiveConfirmedRef.current = true;
         setArchiveConfirmed(true);
         setArchiveState('saved');
       } else if (snap.activeAccount) {
         void persistPostResult(snap.result, snap.activeAccount);
       } else {
-        setArchiveState(queued ? (isOnline ? 'saving' : 'offline_queued') : 'offline_queued');
-        if (queued && isOnline) {
-          void flushPendingSyncQueue(true);
-        }
+        setArchiveState('error');
+        setArchiveError('Missing participant account reference.');
       }
     }
 
     setPhase(snap.phase);
     showToast('Resumed saved participant progress');
-  }, [flushPendingSyncQueue, isOnline, persistPostResult, persistPreSimulation, recoveryPrompt, showToast]);
+  }, [persistPostResult, persistPreSimulation, recoveryPrompt, showToast]);
 
   const handleListAccountsSafe = useCallback(async (): Promise<ParticipantAccount[]> => {
     const cachedActive = loadCachedAccounts().filter(
@@ -1353,25 +1402,8 @@ export default function App() {
     }
     try {
       const remoteActive = await listParticipantAccounts();
-      const pendingQueue = loadPendingSyncQueue();
-      const pendingPreKeys = new Set(
-        pendingQueue
-          .filter((item) => item.kind === 'pre')
-          .map((item) => item.payload.accountKey)
-      );
-      const pendingPostAccounts = pendingQueue
-        .filter(
-          (item): item is Extract<typeof item, { kind: 'post' }> =>
-            item.kind === 'post' && !item.lastError
-        )
-        .map((item) => ({ ...item.account, postCompleted: true }));
-      const pendingLocalAccounts = [
-        ...cachedActive.filter((acc) => pendingPreKeys.has(acc.accountKey)),
-        ...pendingPostAccounts,
-      ];
-      const merged = mergeAccounts(pendingLocalAccounts, remoteActive);
-      replaceCachedAccounts(merged);
-      return merged;
+      replaceCachedAccounts(remoteActive);
+      return remoteActive;
     } catch {
       return cachedActive;
     }
@@ -1403,27 +1435,10 @@ export default function App() {
             removeCachedAccount(remote.accountKey);
             return includeArchived ? remote : null;
           }
-          const hasPendingPostWithoutError = loadPendingSyncQueue().some(
-            (item) =>
-              item.kind === 'post' &&
-              !item.lastError &&
-              (item.account.accountKey === remote.accountKey ||
-                item.account.submissionId === remote.submissionId)
-          );
-          const finalAcc =
-            hasPendingPostWithoutError && !remote.postCompleted
-              ? { ...remote, postCompleted: true }
-              : remote;
-          upsertCachedAccount(finalAcc);
-          return finalAcc;
+          upsertCachedAccount(remote);
+          return remote;
         }
         if (cachedMatch) {
-          const isPendingPre = loadPendingSyncQueue().some(
-            (item) => item.kind === 'pre' && item.payload.accountKey === cachedMatch.accountKey
-          );
-          if (isPendingPre && (includeArchived || cachedMatch.archiveStatus !== 'archived')) {
-            return cachedMatch;
-          }
           removeCachedAccount(cachedMatch.accountKey);
         }
         return null;
@@ -1664,7 +1679,9 @@ export default function App() {
             onAvatarChange={handleAvatarChange}
             onListAccounts={handleListAccountsSafe}
             onLookupAccount={handleLookupAccountSafe}
+            onLookupSessionProgress={lookupSessionProgress}
             onSubmitPreRegistration={handleDemographicsSubmit}
+            onResumeInProgressPre={handleResumeInProgressPre}
             onResumePostAccount={handleResumePostAccount}
             onRetryModels={handleRetryModels}
           />
@@ -1693,18 +1710,10 @@ export default function App() {
             archiveError={archiveError}
             onRetryArchive={() => {
               if (preResult) {
-                void persistPreSimulation(preResult).then((ok) => {
-                  if (ok && loadPendingSyncQueue().length > 0) {
-                    return flushPendingSyncQueue(true);
-                  }
-                });
-              } else {
-                void flushPendingSyncQueue(true);
+                void persistPreSimulation(preResult);
               }
             }}
-            onDoneForLater={() => {
-              void handleEnsureCloudMirrorAndReset();
-            }}
+            onDoneForLater={resetToLanding}
           />
         )}
 
@@ -1773,18 +1782,10 @@ export default function App() {
             archiveError={archiveError}
             onRetryArchive={() => {
               if (result && activeAccount) {
-                void persistPostResult(result, activeAccount).then((ok) => {
-                  if (ok && loadPendingSyncQueue().length > 0) {
-                    return flushPendingSyncQueue(true);
-                  }
-                });
-              } else {
-                void flushPendingSyncQueue(true);
+                void persistPostResult(result, activeAccount);
               }
             }}
-            onRestart={() => {
-              void handleEnsureCloudMirrorAndReset();
-            }}
+            onRestart={resetToLanding}
           />
         )}
 
@@ -1801,38 +1802,23 @@ export default function App() {
           />
         )}
 
-        {/* Offline Safety Net Recovery Modal (Continue or New Participant) */}
+        {/* Local Session Continuity Recovery Modal */}
         {recoveryPrompt && !adminOpen && (
           <SessionRecoveryOverlay
             mode={recoveryPrompt.mode}
             isOnline={isOnline}
             snapshot={recoveryPrompt.snapshot}
-            pendingSyncCount={pendingSyncCount}
-            syncingQueue={syncingQueue}
-            lastSyncError={lastSyncError}
-            onSyncNow={() => {
-              void flushPendingSyncQueue(true);
-            }}
             onContinue={handleContinueRecoveredSession}
             onStartNew={resetToLanding}
           />
         )}
 
-        {/* Admin Dashboard Overlay (Active Stage Switch, Archive, Edit, SVG Download & Copy — No Delete) */}
+        {/* Admin Dashboard Console (Sidebar Navigation, Live Activity Logs, Participants Archive & Exports) */}
         <AdminDashboard
           open={adminOpen}
           activeStage={activeStageMode}
           lockedSections={lockedSections}
           stageModeMeta={stageModeMeta}
-          pendingSyncCount={pendingSyncCount}
-          onFlushPendingSync={flushPendingSyncQueue}
-          onPendingQueueChanged={() => {
-            const remaining = loadPendingSyncQueue();
-            setPendingSyncCount(remaining.length);
-            if (remaining.length === 0) {
-              setLastSyncError(null);
-            }
-          }}
           onClose={() => setAdminOpen(false)}
         />
       </div>

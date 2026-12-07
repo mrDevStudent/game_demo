@@ -1,33 +1,24 @@
 import {
   AvatarGender,
+  CanvasProgressSnapshot,
   DemographicsData,
   LikertScore,
   ParticipantAccount,
   PreSimulationAnswer,
   PreSimulationResult,
-  QuestionnaireAnswer,
   QuestResult,
-  RoomId,
   SimPhase,
   SimulationStage,
-  TelemetryEvent,
 } from '../types';
 
+export type { CanvasProgressSnapshot };
+
 const RECOVERY_KEY = 'campus_quest_session_recovery_v1';
-const SYNC_QUEUE_KEY = 'campus_quest_pending_sync_v1';
+const LEGACY_SYNC_QUEUE_KEY = 'campus_quest_pending_sync_v1';
+const LEGACY_CLOUD_RECOVERY_KEY = 'campus_quest_cloud_recovery_ids_v1';
 const ACCOUNTS_CACHE_KEY = 'campus_quest_accounts_cache_v1';
 const STAGE_MODE_CACHE_KEY = 'campus_quest_stage_mode_v1';
 const LOCKED_SECTIONS_CACHE_KEY = 'campus_quest_locked_sections_v1';
-
-export interface CanvasProgressSnapshot {
-  stage: SimulationStage;
-  answeredByRoom: Record<RoomId, QuestionnaireAnswer[]>;
-  roomOrder: RoomId[];
-  elapsedMs: number;
-  moveTimeMs: number;
-  events: TelemetryEvent[];
-  samples: [number, number, number][];
-}
 
 export interface SessionRecoverySnapshot {
   version: 1;
@@ -37,6 +28,8 @@ export interface SessionRecoverySnapshot {
   selectedAvatar: AvatarGender;
   demographics: DemographicsData | null;
   activeAccount: ParticipantAccount | null;
+  preParticipantCode?: string;
+  preSubmissionId?: string;
   preAnswers: PreSimulationAnswer[];
   preDurationMs: number;
   preResult: PreSimulationResult | null;
@@ -50,31 +43,18 @@ export interface SessionRecoverySnapshot {
   archiveConfirmed?: boolean;
 }
 
-export type PendingSyncItem =
-  | {
-      id: string;
-      kind: 'pre';
-      createdAtMs: number;
-      payload: PreSimulationResult;
-      lastError?: string;
-      lastAttemptAtMs?: number;
-      retryCount?: number;
-      nextRetryAtMs?: number;
-    }
-  | {
-      id: string;
-      kind: 'post';
-      createdAtMs: number;
-      result: QuestResult;
-      account: ParticipantAccount;
-      lastError?: string;
-      lastAttemptAtMs?: number;
-      retryCount?: number;
-      nextRetryAtMs?: number;
-    };
-
 function isStorageAvailable(): boolean {
   return typeof window !== 'undefined' && typeof window.localStorage !== 'undefined';
+}
+
+export function clearLegacySyncStorage(): void {
+  if (!isStorageAvailable()) return;
+  try {
+    window.localStorage.removeItem(LEGACY_SYNC_QUEUE_KEY);
+    window.localStorage.removeItem(LEGACY_CLOUD_RECOVERY_KEY);
+  } catch {
+    // Ignore storage cleanup errors
+  }
 }
 
 export function saveRecoverySnapshot(snapshot: SessionRecoverySnapshot): void {
@@ -183,102 +163,6 @@ export function countRecoveryProgress(snapshot: SessionRecoverySnapshot): {
   return { answered, total: 20, stageLabel };
 }
 
-export function loadPendingSyncQueue(): PendingSyncItem[] {
-  if (!isStorageAvailable()) return [];
-  try {
-    const raw = window.localStorage.getItem(SYNC_QUEUE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) return [];
-    return (parsed as PendingSyncItem[]).sort((a, b) => {
-      if (a.kind !== b.kind) return a.kind === 'pre' ? -1 : 1;
-      return a.createdAtMs - b.createdAtMs;
-    });
-  } catch {
-    return [];
-  }
-}
-
-export function enqueuePendingSync(item: PendingSyncItem): void {
-  if (!isStorageAvailable()) return;
-  try {
-    const existing = loadPendingSyncQueue().filter((x) => x.id !== item.id);
-    existing.push(item);
-    window.localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(existing));
-  } catch {
-    // Ignore storage error
-  }
-}
-
-function isStructuralSyncError(errorMessage?: string): boolean {
-  if (!errorMessage) return false;
-  const lower = errorMessage.toLowerCase();
-  return (
-    lower.includes('missing or insufficient permissions') ||
-    lower.includes('duplicate name') ||
-    lower.includes('already registered') ||
-    lower.includes('was not found on server') ||
-    lower.includes('already marked completed') ||
-    lower.includes('already marked post-completed') ||
-    lower.includes('disallowed') ||
-    lower.includes('archived on server') ||
-    lower.includes('only recorded') ||
-    lower.includes('invalid accountkey') ||
-    lower.includes('invalid submissionid')
-  );
-}
-
-export function isPendingSyncItemDueForAutoRetry(
-  item: PendingSyncItem,
-  now = Date.now()
-): boolean {
-  if (typeof item.nextRetryAtMs !== 'number') return true;
-  return now >= item.nextRetryAtMs;
-}
-
-export function updatePendingSyncItemError(id: string, errorMessage?: string): void {
-  if (!isStorageAvailable()) return;
-  try {
-    const queue = loadPendingSyncQueue();
-    let changed = false;
-    const now = Date.now();
-    const next = queue.map((item) => {
-      if (item.id !== id) return item;
-      changed = true;
-      const nextRetryCount = (item.retryCount ?? 0) + 1;
-      const backoffMs = isStructuralSyncError(errorMessage)
-        ? 10 * 60 * 1000
-        : Math.min(5 * 60 * 1000, 15 * 1000 * Math.pow(2, Math.min(4, nextRetryCount - 1)));
-      return {
-        ...item,
-        lastAttemptAtMs: now,
-        retryCount: nextRetryCount,
-        nextRetryAtMs: now + backoffMs,
-        lastError: errorMessage ? errorMessage.slice(0, 300) : undefined,
-      };
-    });
-    if (changed) {
-      window.localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(next));
-    }
-  } catch {
-    // Ignore storage error
-  }
-}
-
-export function removePendingSyncItem(id: string): void {
-  if (!isStorageAvailable()) return;
-  try {
-    const filtered = loadPendingSyncQueue().filter((x) => x.id !== id);
-    if (filtered.length === 0) {
-      window.localStorage.removeItem(SYNC_QUEUE_KEY);
-    } else {
-      window.localStorage.setItem(SYNC_QUEUE_KEY, JSON.stringify(filtered));
-    }
-  } catch {
-    // Ignore
-  }
-}
-
 export function loadCachedAccounts(): ParticipantAccount[] {
   if (!isStorageAvailable()) return [];
   try {
@@ -288,16 +172,6 @@ export function loadCachedAccounts(): ParticipantAccount[] {
     return Array.isArray(parsed) ? (parsed as ParticipantAccount[]) : [];
   } catch {
     return [];
-  }
-}
-
-export function saveCachedAccounts(accounts: ParticipantAccount[]): void {
-  if (!isStorageAvailable()) return;
-  try {
-    const merged = mergeAccounts(loadCachedAccounts(), accounts);
-    window.localStorage.setItem(ACCOUNTS_CACHE_KEY, JSON.stringify(merged));
-  } catch {
-    // Ignore
   }
 }
 
@@ -335,32 +209,6 @@ export function upsertCachedAccount(account: ParticipantAccount): void {
   } catch {
     // Ignore
   }
-}
-
-export function mergeAccounts(
-  localList: ParticipantAccount[],
-  remoteList: ParticipantAccount[]
-): ParticipantAccount[] {
-  const map = new Map<string, ParticipantAccount>();
-  for (const item of localList) {
-    map.set(item.accountKey, item);
-  }
-  for (const item of remoteList) {
-    const prev = map.get(item.accountKey);
-    if (!prev) {
-      map.set(item.accountKey, item);
-    } else {
-      // Preserve postCompleted if either source already completed it locally
-      map.set(item.accountKey, {
-        ...item,
-        postCompleted: item.postCompleted || prev.postCompleted,
-        archiveStatus: item.archiveStatus ?? prev.archiveStatus ?? 'active',
-      });
-    }
-  }
-  return Array.from(map.values()).sort((a, b) =>
-    a.demographics.name.localeCompare(b.demographics.name, undefined, { sensitivity: 'base' })
-  );
 }
 
 export function saveCachedStageMode(stage: SimulationStage): void {

@@ -88,7 +88,7 @@ interface CampusCanvasProps {
   onTimerTick: (elapsedMs: number) => void;
   onToast: (message: string) => void;
   onPickupSfx: () => void;
-  onProgressSnapshot?: (snapshot: CanvasProgressSnapshot) => void;
+  onProgressSnapshot?: (snapshot: CanvasProgressSnapshot, immediate?: boolean) => void;
   onAreaComplete?: (
     stage: SimulationStage,
     roomId: RoomId,
@@ -797,24 +797,27 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
     };
 
     let lastSnapshotEmitPerf = 0;
-    const emitProgressSnapshot = (stage: SimulationStage, nowPerf: number) => {
+    const emitProgressSnapshot = (stage: SimulationStage, nowPerf: number, immediate = false) => {
       const stageStart = stage === 'pre' ? telemetry.preStartPerf : telemetry.questStartPerf;
       const elapsedMs = stageStart > 0 ? Math.max(0, Math.round(nowPerf - stageStart)) : 0;
       lastSnapshotEmitPerf = nowPerf;
-      callbacksRef.current.onProgressSnapshot?.({
-        stage,
-        answeredByRoom: {
-          classroom: [...answeredByRoom.classroom],
-          library: [...answeredByRoom.library],
-          canteen: [...answeredByRoom.canteen],
-          principal: [...answeredByRoom.principal],
+      callbacksRef.current.onProgressSnapshot?.(
+        {
+          stage,
+          answeredByRoom: {
+            classroom: [...answeredByRoom.classroom],
+            library: [...answeredByRoom.library],
+            canteen: [...answeredByRoom.canteen],
+            principal: [...answeredByRoom.principal],
+          },
+          roomOrder: [...roomOrder],
+          elapsedMs,
+          moveTimeMs: Math.round(telemetry.moveTimeSec * 1000),
+          events: [...telemetry.events],
+          samples: [...telemetry.samples],
         },
-        roomOrder: [...roomOrder],
-        elapsedMs,
-        moveTimeMs: Math.round(telemetry.moveTimeSec * 1000),
-        events: [...telemetry.events],
-        samples: [...telemetry.samples],
-      });
+        immediate
+      );
     };
 
     const clearRoomNpcs = () => {
@@ -1070,7 +1073,7 @@ export const CampusCanvas: React.FC<CampusCanvasProps> = ({
       callbacksRef.current.onPickupSfx();
       callbacksRef.current.onActiveQuestionChange(null, null);
       emitRoomProgress(stage);
-      emitProgressSnapshot(stage, nowPerf);
+      emitProgressSnapshot(stage, nowPerf, true);
 
       npc.state = 'acknowledging';
       npc.ackRemaining = 0.55;

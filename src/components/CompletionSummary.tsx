@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CheckCircle2, CloudUpload, Lock, RefreshCw, RotateCcw, WifiOff } from 'lucide-react';
+import { CheckCircle2, CloudUpload, Lock, RefreshCw, RotateCcw } from 'lucide-react';
 import {
   calculatePostScorePercent,
   calculatePreScorePercent,
@@ -12,7 +12,7 @@ import { formatGenderDisplay, QuestResult, RoomId } from '../types';
 
 interface CompletionSummaryProps {
   result: QuestResult;
-  archiveState: 'saving' | 'saved' | 'offline_queued' | 'error';
+  archiveState: 'saving' | 'saved' | 'error';
   archiveError: string | null;
   onRetryArchive: () => void;
   onRestart: () => void | Promise<void>;
@@ -105,30 +105,9 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
                 <span>Archived to Researcher Database</span>
               </span>
             )}
-            {archiveState === 'offline_queued' && (
-              <div className="inline-flex flex-col items-center gap-1 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-500/30 px-3 py-2 text-xs font-medium text-amber-800 dark:text-amber-200 max-w-md">
-                <div className="inline-flex flex-wrap items-center justify-center gap-2">
-                  <WifiOff className="w-3.5 h-3.5 shrink-0" />
-                  <span>Saved locally on this device · Auto-syncs when internet returns</span>
-                  <button
-                    type="button"
-                    onClick={onRetryArchive}
-                    className="inline-flex items-center gap-1 font-semibold underline hover:text-amber-950 dark:hover:text-white"
-                  >
-                    <RefreshCw className="w-3 h-3" />
-                    <span>Sync Now</span>
-                  </button>
-                </div>
-                {archiveError && (
-                  <span className="text-[11px] text-rose-700 dark:text-rose-300 break-words text-center">
-                    Sync error: {archiveError}
-                  </span>
-                )}
-              </div>
-            )}
             {archiveState === 'error' && (
               <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-transparent dark:border-rose-500/30 px-3 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-200">
-                <span>Could not save automatically{archiveError ? ` (${archiveError})` : ''}.</span>
+                <span>Could not save to database{archiveError ? ` (${archiveError})` : ''}.</span>
                 <button
                   type="button"
                   onClick={onRetryArchive}
@@ -430,10 +409,10 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
           </span>
         </div>
 
-        {(archiveState === 'offline_queued' || archiveState === 'error') && (
+        {archiveState === 'error' && (
           <div className="mb-3 rounded-2xl border border-amber-300 dark:border-amber-500/40 bg-amber-50/90 dark:bg-amber-950/45 px-4 py-3 text-xs text-amber-950 dark:text-amber-100 space-y-2">
             <p className="font-semibold">
-              Not yet in the main Researcher Table — this record is queued on this device and sent to the Admin Recovery Queue.
+              Archive save did not finish yet — tap Retry Save to Database while online. Your session was still recorded in Admin Log History.
             </p>
             {confirmUnsavedExit && (
               <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -457,7 +436,7 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
                   }}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400 dark:border-amber-500/50 bg-white dark:bg-[#162856] px-3 py-1.5 text-xs font-semibold text-amber-950 dark:text-amber-100 hover:bg-amber-100/70 disabled:opacity-60 transition-colors"
                 >
-                  <span>{exiting ? 'Preparing recovery queue…' : 'Confirm Start New Session'}</span>
+                  <span>{exiting ? 'Returning…' : 'Confirm Start New Session'}</span>
                 </button>
               </div>
             )}
@@ -465,7 +444,7 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
         )}
 
         <div className="flex flex-wrap gap-2">
-          {(archiveState === 'offline_queued' || archiveState === 'error') && (
+          {archiveState === 'error' && (
             <button
               type="button"
               onClick={() => {
@@ -496,7 +475,7 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
               {archiveState === 'saving'
                 ? 'Archiving record… Please wait'
                 : exiting
-                  ? 'Saving to recovery queue…'
+                  ? 'Returning…'
                   : 'Start New Session'}
             </span>
           </button>

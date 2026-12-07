@@ -249,132 +249,73 @@
         "updatedAt"
       ]
     },
-    "SyncRecoveryItem": {
-      "title": "SyncRecoveryItem",
-      "description": "Shared cloud recovery queue entry mirrored from any participant/proctor browser when a Pre-Simulation or Post-Simulation + Survey write fails or is queued offline, enabling any verified administrator on any device to inspect and Force Sync or dismiss the record. Deletion is forbidden (status transitions to resolved or dismissed).",
+    "SessionProgress": {
+      "title": "SessionProgress",
+      "description": "Real-time per-question Q1-Q20 and Part IV Survey cloud checkpoint keyed by deterministic SHA-256 participant accountKey, allowing interrupted Pre-Simulation, Post-Simulation, or Survey sessions to resume by entering the participant's full name.",
       "type": "object",
       "properties": {
-        "recoveryId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^(pre|post)_[a-zA-Z0-9_\\-]+$",
-          "description": "Deterministic recovery document ID (<kind>_<submissionId>)."
-        },
-        "kind": {
-          "type": "string",
-          "enum": ["pre", "post"],
-          "description": "Stage of the queued unsynced submission."
-        },
-        "status": {
-          "type": "string",
-          "enum": ["pending", "resolved", "dismissed"],
-          "description": "Lifecycle status of the recovery entry."
-        },
-        "submissionId": {
-          "type": "string",
-          "minLength": 1,
-          "maxLength": 128,
-          "pattern": "^[a-zA-Z0-9_\\-]+$",
-          "description": "Target submissionId in questSubmissions."
-        },
         "accountKey": {
           "type": "string",
           "minLength": 36,
           "maxLength": 36,
           "pattern": "^acc_[a-f0-9]{32}$",
-          "description": "Linked participant account key."
+          "description": "Deterministic SHA-256 account key derived from normalized full name."
+        },
+        "stage": {
+          "type": "string",
+          "enum": ["pre", "pre_completed", "post", "survey", "completed"],
+          "description": "Current checkpoint stage."
         },
         "participant": {
           "type": "string",
-          "minLength": 6,
           "maxLength": 12,
-          "pattern": "^[A-Z0-9]+$",
-          "description": "6-character participant code."
+          "description": "Generated 6-character participant code."
+        },
+        "submissionId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Linked document ID in questSubmissions."
         },
         "demographics": {
           "type": "object",
-          "description": "Participant demographic snapshot."
+          "description": "Participant demographics and consent snapshot."
         },
         "character": {
           "type": "string",
           "enum": ["female", "male"],
           "description": "Selected 3D character avatar."
         },
-        "preScorePercent": {
+        "answeredCount": {
           "type": "number",
-          "description": "Pre-Simulation percentage score (0-100)."
+          "description": "Number of answered items (0-20) in the active stage."
         },
-        "preAnsweredCount": {
-          "type": "number",
-          "description": "Number of Pre-Simulation items answered."
-        },
-        "preDurationMs": {
-          "type": "number",
-          "description": "Pre-Simulation duration in milliseconds."
-        },
-        "preAnswers": {
-          "type": "array",
-          "description": "Recorded Pre-Simulation scenario responses."
-        },
-        "durationMs": {
-          "type": "number",
-          "description": "Post-Simulation duration in milliseconds."
-        },
-        "surveyDurationMs": {
-          "type": "number",
-          "description": "Survey Questionnaire duration in milliseconds."
-        },
-        "totalAnswered": {
-          "type": "number",
-          "description": "Total Post-Simulation questionnaire items answered."
+        "answeredByRoom": {
+          "type": "object",
+          "description": "Map of room IDs (classroom, library, canteen, principal) to recorded answers (<=5 each)."
         },
         "roomOrder": {
           "type": "array",
-          "description": "Order of visited campus areas."
+          "description": "Ordered list of visited room IDs."
         },
-        "answers": {
-          "type": "array",
-          "description": "Recorded Post-Simulation area answers."
-        },
-        "surveyResponses": {
-          "type": "array",
-          "description": "Recorded Survey Likert responses."
+        "elapsedMs": {
+          "type": "number",
+          "description": "Elapsed stage duration in milliseconds."
         },
         "moveTimeMs": {
           "type": "number",
-          "description": "Active walking duration in milliseconds."
+          "description": "Active walking time in milliseconds."
         },
-        "events": {
-          "type": "array",
-          "description": "Navigation and questionnaire telemetry events."
+        "part4Ratings": {
+          "type": "object",
+          "description": "Map of Part IV Survey question IDs to Likert ratings (1-5)."
         },
-        "samples": {
-          "type": "array",
-          "description": "Downsampled 1Hz spatial trajectory coordinates."
-        },
-        "lastError": {
-          "type": "string",
-          "maxLength": 500,
-          "description": "Most recent archival error message."
-        },
-        "lastAttemptAtMs": {
+        "part4SectionIndex": {
           "type": "number",
-          "description": "Epoch milliseconds of last sync attempt."
+          "description": "Current Part IV Survey tab index (0-3)."
         },
-        "queuedAtMs": {
+        "part4ElapsedMs": {
           "type": "number",
-          "description": "Epoch milliseconds when first queued."
-        },
-        "reportedDeviceLabel": {
-          "type": "string",
-          "maxLength": 80,
-          "description": "Concise browser/platform label of reporting device."
-        },
-        "resolvedBy": {
-          "type": "string",
-          "maxLength": 160,
-          "description": "Admin email or auto_sync marker once resolved or dismissed."
+          "description": "Elapsed Part IV Survey time in milliseconds."
         },
         "createdAt": {
           "type": "string",
@@ -388,34 +329,104 @@
         }
       },
       "required": [
-        "recoveryId",
-        "kind",
-        "status",
-        "submissionId",
         "accountKey",
+        "stage",
         "participant",
+        "submissionId",
         "demographics",
         "character",
-        "preScorePercent",
-        "preAnsweredCount",
-        "preDurationMs",
-        "preAnswers",
-        "durationMs",
-        "surveyDurationMs",
-        "totalAnswered",
+        "answeredCount",
+        "answeredByRoom",
         "roomOrder",
-        "answers",
-        "surveyResponses",
+        "elapsedMs",
         "moveTimeMs",
-        "events",
-        "samples",
-        "lastError",
-        "lastAttemptAtMs",
-        "queuedAtMs",
-        "reportedDeviceLabel",
-        "resolvedBy",
+        "part4Ratings",
+        "part4SectionIndex",
+        "part4ElapsedMs",
         "createdAt",
         "updatedAt"
+      ]
+    },
+    "ActivityLog": {
+      "title": "ActivityLog",
+      "description": "Append-only live participant milestone log recording entries into Pre-Sim, Pre-Sim completion, Post-Sim entry, Part IV Survey entry, and final Survey + Post-Sim completion so every participant activity is immediately visible to administrators.",
+      "type": "object",
+      "properties": {
+        "eventType": {
+          "type": "string",
+          "enum": ["entered_pre", "completed_pre", "entered_post", "entered_survey", "completed_post_survey"],
+          "description": "Participant lifecycle milestone."
+        },
+        "accountKey": {
+          "type": "string",
+          "minLength": 36,
+          "maxLength": 36,
+          "pattern": "^acc_[a-f0-9]{32}$",
+          "description": "Linked participant account key."
+        },
+        "participant": {
+          "type": "string",
+          "maxLength": 12,
+          "description": "6-character participant code."
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 80,
+          "description": "Participant full name."
+        },
+        "section": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 60,
+          "description": "Participant course and section."
+        },
+        "stage": {
+          "type": "string",
+          "enum": ["pre", "post"],
+          "description": "Simulation stage context."
+        },
+        "answeredCount": {
+          "type": "number",
+          "description": "Answered items count (0-20) at the time of the event."
+        },
+        "scorePercent": {
+          "type": "number",
+          "description": "Score percentage (0-100, or -1 if not yet completed)."
+        },
+        "surveyMean": {
+          "type": "number",
+          "description": "Part IV Survey mean rating (1-5, or -1 if not yet completed)."
+        },
+        "submissionId": {
+          "type": "string",
+          "maxLength": 128,
+          "description": "Linked submission ID in questSubmissions."
+        },
+        "detail": {
+          "type": "string",
+          "maxLength": 240,
+          "description": "Human-readable milestone summary."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": [
+        "eventType",
+        "accountKey",
+        "participant",
+        "name",
+        "section",
+        "stage",
+        "answeredCount",
+        "scorePercent",
+        "surveyMean",
+        "submissionId",
+        "detail",
+        "createdAt"
       ]
     }
   },
@@ -436,9 +447,13 @@
       "schema": { "$ref": "#/entities/QuestSubmission" },
       "description": "Persistent archive of Pre-Simulation and Post-Simulation participant sessions."
     },
-    "/syncRecoveryQueue/{recoveryId}": {
-      "schema": { "$ref": "#/entities/SyncRecoveryItem" },
-      "description": "Cross-device shared queue of unsynced Pre-Sim and Post-Sim + Survey submissions visible to all verified administrators."
+    "/sessionProgress/{accountKey}": {
+      "schema": { "$ref": "#/entities/SessionProgress" },
+      "description": "Per-question Q1-Q20 and Part IV Survey cloud checkpoints keyed by SHA-256 accountKey."
+    },
+    "/activityLogs/{logId}": {
+      "schema": { "$ref": "#/entities/ActivityLog" },
+      "description": "Real-time append-only log history of Pre/Post entry, Survey entry, and completion milestones."
     }
   }
 }

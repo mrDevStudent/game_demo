@@ -197,114 +197,129 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
-    function isValidSyncRecoveryItem(data) {
+    function isValidRoomAnswerList(listVal) {
+      return listVal is list
+        && listVal.size() <= 5
+        && (listVal.size() == 0 || listVal[0] is map);
+    }
+
+    function isValidSessionProgress(data) {
       return data.keys().hasAll([
-          'recoveryId',
-          'kind',
-          'status',
-          'submissionId',
           'accountKey',
+          'stage',
           'participant',
+          'submissionId',
           'demographics',
           'character',
-          'preScorePercent',
-          'preAnsweredCount',
-          'preDurationMs',
-          'preAnswers',
-          'durationMs',
-          'surveyDurationMs',
-          'totalAnswered',
+          'answeredCount',
+          'answeredByRoom',
           'roomOrder',
-          'answers',
-          'surveyResponses',
+          'elapsedMs',
           'moveTimeMs',
-          'events',
-          'samples',
-          'lastError',
-          'lastAttemptAtMs',
-          'queuedAtMs',
-          'reportedDeviceLabel',
-          'resolvedBy',
+          'part4Ratings',
+          'part4SectionIndex',
+          'part4ElapsedMs',
           'createdAt',
           'updatedAt'
         ])
         && data.keys().hasOnly([
-          'recoveryId',
-          'kind',
-          'status',
-          'submissionId',
           'accountKey',
+          'stage',
           'participant',
+          'submissionId',
           'demographics',
           'character',
-          'preScorePercent',
-          'preAnsweredCount',
-          'preDurationMs',
-          'preAnswers',
-          'durationMs',
-          'surveyDurationMs',
-          'totalAnswered',
+          'answeredCount',
+          'answeredByRoom',
           'roomOrder',
-          'answers',
-          'surveyResponses',
+          'elapsedMs',
           'moveTimeMs',
-          'events',
-          'samples',
-          'lastError',
-          'lastAttemptAtMs',
-          'queuedAtMs',
-          'reportedDeviceLabel',
-          'resolvedBy',
+          'part4Ratings',
+          'part4SectionIndex',
+          'part4ElapsedMs',
           'createdAt',
           'updatedAt'
         ])
-        && isValidId(data.recoveryId)
-        && data.recoveryId.matches('^(pre|post)_[a-zA-Z0-9_\\-]+$')
-        && (data.kind == 'pre' || data.kind == 'post')
-        && (data.status == 'pending' || data.status == 'resolved' || data.status == 'dismissed')
-        && isValidId(data.submissionId)
         && isValidAccountKey(data.accountKey)
+        && data.stage in ['pre', 'pre_completed', 'post', 'survey', 'completed']
         && data.participant is string
-        && data.participant.size() >= 6
         && data.participant.size() <= 12
-        && data.participant.matches('^[A-Z0-9]+$')
+        && (data.participant == '' || data.participant.matches('^[A-Z0-9]{6,12}$'))
+        && data.submissionId is string
+        && data.submissionId.size() <= 128
+        && (data.submissionId == '' || isValidId(data.submissionId))
         && isValidDemographics(data.demographics)
         && (data.character == 'female' || data.character == 'male')
-        && data.preScorePercent is number && data.preScorePercent >= 0 && data.preScorePercent <= 100
-        && data.preAnsweredCount is number && data.preAnsweredCount >= 0 && data.preAnsweredCount <= 20
-        && data.preDurationMs is number && data.preDurationMs >= 0 && data.preDurationMs <= 7200000
-        && data.preAnswers is list && data.preAnswers.size() <= 20
-        && (data.preAnswers.size() == 0 || data.preAnswers[0] is map)
-        && data.durationMs is number && data.durationMs >= 0 && data.durationMs <= 7200000
-        && data.surveyDurationMs is number && data.surveyDurationMs >= 0 && data.surveyDurationMs <= 7200000
-        && data.totalAnswered is number && data.totalAnswered >= 0 && data.totalAnswered <= 20
+        && data.answeredCount is number && data.answeredCount >= 0 && data.answeredCount <= 20
+        && data.answeredByRoom is map
+        && data.answeredByRoom.keys().hasAll(['classroom', 'library', 'canteen', 'principal'])
+        && data.answeredByRoom.keys().hasOnly(['classroom', 'library', 'canteen', 'principal'])
+        && isValidRoomAnswerList(data.answeredByRoom.classroom)
+        && isValidRoomAnswerList(data.answeredByRoom.library)
+        && isValidRoomAnswerList(data.answeredByRoom.canteen)
+        && isValidRoomAnswerList(data.answeredByRoom.principal)
         && data.roomOrder is list && data.roomOrder.size() <= 4
-        && (data.roomOrder.size() == 0 || (data.roomOrder[0] is string && data.roomOrder[0].size() <= 40))
-        && data.answers is list && data.answers.size() <= 20
-        && (data.answers.size() == 0 || data.answers[0] is map)
-        && data.surveyResponses is list && data.surveyResponses.size() <= 20
-        && (data.surveyResponses.size() == 0 || data.surveyResponses[0] is map)
+        && (data.roomOrder.size() == 0 || data.roomOrder[0] is string)
+        && data.elapsedMs is number && data.elapsedMs >= 0 && data.elapsedMs <= 7200000
         && data.moveTimeMs is number && data.moveTimeMs >= 0 && data.moveTimeMs <= 7200000
-        && data.events is list && data.events.size() <= 500
-        && (data.events.size() == 0 || data.events[0] is map)
-        && data.samples is list && data.samples.size() <= 1500
-        && (data.samples.size() == 0 || data.samples[0] is map)
-        && data.lastError is string && data.lastError.size() <= 500
-        && data.lastAttemptAtMs is number && data.lastAttemptAtMs >= 0 && data.lastAttemptAtMs <= 9999999999999
-        && data.queuedAtMs is number && data.queuedAtMs >= 0 && data.queuedAtMs <= 9999999999999
-        && data.reportedDeviceLabel is string && data.reportedDeviceLabel.size() <= 80
-        && data.resolvedBy is string && data.resolvedBy.size() <= 160
+        && data.part4Ratings is map && data.part4Ratings.size() <= 20
+        && data.part4SectionIndex is number && data.part4SectionIndex >= 0 && data.part4SectionIndex <= 3
+        && data.part4ElapsedMs is number && data.part4ElapsedMs >= 0 && data.part4ElapsedMs <= 7200000
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
 
-    function isValidSyncRecoveryStatusUpdate(data) {
-      return data.keys().hasAll(['status', 'resolvedBy', 'updatedAt'])
-        && (data.status == 'pending' || data.status == 'resolved' || data.status == 'dismissed')
-        && data.resolvedBy is string && data.resolvedBy.size() <= 160
-        && (!('lastError' in data) || (data.lastError is string && data.lastError.size() <= 500))
-        && (!('lastAttemptAtMs' in data) || (data.lastAttemptAtMs is number && data.lastAttemptAtMs >= 0 && data.lastAttemptAtMs <= 9999999999999))
-        && data.updatedAt is timestamp;
+    function isValidActivityLog(data) {
+      return data.keys().hasAll([
+          'eventType',
+          'accountKey',
+          'participant',
+          'name',
+          'section',
+          'stage',
+          'answeredCount',
+          'scorePercent',
+          'surveyMean',
+          'submissionId',
+          'detail',
+          'createdAt'
+        ])
+        && data.keys().hasOnly([
+          'eventType',
+          'accountKey',
+          'participant',
+          'name',
+          'section',
+          'stage',
+          'answeredCount',
+          'scorePercent',
+          'surveyMean',
+          'submissionId',
+          'detail',
+          'createdAt'
+        ])
+        && data.eventType in [
+          'entered_pre',
+          'completed_pre',
+          'entered_post',
+          'entered_survey',
+          'completed_post_survey'
+        ]
+        && isValidAccountKey(data.accountKey)
+        && data.participant is string
+        && data.participant.size() <= 12
+        && (data.participant == '' || data.participant.matches('^[A-Z0-9]{6,12}$'))
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && data.section is string && data.section.size() >= 1 && data.section.size() <= 60
+        && (data.stage == 'pre' || data.stage == 'post')
+        && data.answeredCount is number && data.answeredCount >= 0 && data.answeredCount <= 20
+        && data.scorePercent is number && data.scorePercent >= -1 && data.scorePercent <= 100
+        && data.surveyMean is number && data.surveyMean >= -1 && data.surveyMean <= 5
+        && data.submissionId is string
+        && data.submissionId.size() <= 128
+        && (data.submissionId == '' || isValidId(data.submissionId))
+        && data.detail is string && data.detail.size() <= 240
+        && data.createdAt is timestamp;
     }
 
     // 3. Admins allowlist (read own marker only; writes disabled from client)
@@ -622,104 +637,42 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 7. Cross-Device Sync Recovery Queue (any device can report/refresh pending unsynced submissions; ONLY verified admins can read/recover/dismiss; NO delete)
-    match /syncRecoveryQueue/{recoveryId} {
-      allow get: if isValidId(recoveryId) && isAdmin();
+    // 7. Per-Question Cloud Checkpoints (direct SHA-256 key lookup & real-time Q1-Q20/Survey checkpointing; Admin list-able; NO delete)
+    match /sessionProgress/{accountKey} {
+      allow get: if isValidId(accountKey) && isValidAccountKey(accountKey);
       allow list: if isVerifiedAdminEmail();
 
-      allow create: if isValidId(recoveryId)
-        && isValidSyncRecoveryItem(incoming())
-        && incoming().recoveryId == recoveryId
-        && incoming().status == 'pending'
-        && incoming().resolvedBy == ''
+      allow create: if isValidId(accountKey)
+        && isValidAccountKey(accountKey)
+        && isValidSessionProgress(incoming())
+        && incoming().accountKey == accountKey
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isValidId(recoveryId)
-        && incoming().updatedAt == request.time
-        && (
-          // Device update / re-open / auto-resolve (evaluated first so unauthenticated devices do not trigger isAdmin() path lookups)
-          (
-            isValidSyncRecoveryItem(incoming())
-            && incoming().recoveryId == existing().recoveryId
-            && incoming().kind == existing().kind
-            && incoming().submissionId == existing().submissionId
-            && incoming().accountKey == existing().accountKey
-            && incoming().participant == existing().participant
-            && incoming().character == existing().character
-            && incoming().preScorePercent == existing().preScorePercent
-            && incoming().preAnsweredCount == existing().preAnsweredCount
-            && incoming().preDurationMs == existing().preDurationMs
-            && incoming().preAnswers.size() == existing().preAnswers.size()
-            && incoming().durationMs == existing().durationMs
-            && incoming().surveyDurationMs == existing().surveyDurationMs
-            && incoming().totalAnswered == existing().totalAnswered
-            && incoming().roomOrder.size() == existing().roomOrder.size()
-            && incoming().answers.size() == existing().answers.size()
-            && incoming().surveyResponses.size() == existing().surveyResponses.size()
-            && incoming().moveTimeMs == existing().moveTimeMs
-            && incoming().events.size() == existing().events.size()
-            && incoming().samples.size() == existing().samples.size()
-            && incoming().queuedAtMs == existing().queuedAtMs
-            && incoming().createdAt == existing().createdAt
-            && (
-              // Device updating lastError/attempt metadata on an already-pending recovery record
-              (
-                existing().status == 'pending'
-                && incoming().status == 'pending'
-                && incoming().resolvedBy == ''
-              )
-              ||
-              // Device re-opening a dismissed/resolved recovery record when submission is not yet saved/completed on server
-              (
-                existing().status != 'pending'
-                && incoming().status == 'pending'
-                && incoming().resolvedBy == ''
-                && (
-                  (existing().kind == 'pre'
-                    && !exists(/databases/$(database)/documents/questSubmissions/$(existing().submissionId)))
-                  ||
-                  (existing().kind == 'post'
-                    && !(
-                      exists(/databases/$(database)/documents/questSubmissions/$(existing().submissionId))
-                      && get(/databases/$(database)/documents/questSubmissions/$(existing().submissionId)).data.stageStatus == 'completed'
-                    ))
-                )
-              )
-              ||
-              // Auto-resolve once the actual questSubmissions archive document is confirmed saved/completed on server
-              (
-                existing().status == 'pending'
-                && incoming().status == 'resolved'
-                && incoming().resolvedBy == 'auto_sync'
-                && incoming().lastError == existing().lastError
-                && incoming().lastAttemptAtMs == existing().lastAttemptAtMs
-                && incoming().reportedDeviceLabel == existing().reportedDeviceLabel
-                && (
-                  (existing().kind == 'pre'
-                    && exists(/databases/$(database)/documents/questSubmissions/$(existing().submissionId)))
-                  ||
-                  (existing().kind == 'post'
-                    && exists(/databases/$(database)/documents/questSubmissions/$(existing().submissionId))
-                    && get(/databases/$(database)/documents/questSubmissions/$(existing().submissionId)).data.stageStatus == 'completed')
-                )
-              )
-            )
-          )
-          ||
-          // Verified Admin resolving, dismissing, or re-opening a recovery queue item (supports legacy items)
-          (
-            isAdmin()
-            && isValidSyncRecoveryStatusUpdate(incoming())
-            && (incoming().status == 'resolved' || incoming().status == 'dismissed' || incoming().status == 'pending')
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolvedBy', 'lastError', 'lastAttemptAtMs', 'updatedAt'])
-            && (incoming().status == 'pending'
-              ? incoming().resolvedBy == ''
-              : incoming().resolvedBy.lower() == request.auth.token.email.lower())
-          )
-        );
+      allow update: if isValidId(accountKey)
+        && isValidAccountKey(accountKey)
+        && isValidSessionProgress(incoming())
+        && incoming().accountKey == existing().accountKey
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time;
 
       allow delete: if false;
+    }
+
+    // 8. Append-Only Live Activity Logs (records Pre/Post/Survey entry and completion immediately; Admin-only read; NO update or delete)
+    match /activityLogs/{logId} {
+      allow get, list: if isVerifiedAdminEmail();
+
+      allow create: if isValidId(logId)
+        && isValidActivityLog(incoming())
+        && incoming().createdAt == request.time;
+
+      allow update, delete: if false;
+    }
+
+    // 9. Retired Sync Recovery Queue (disabled cleanly; No-Delete Policy preserved)
+    match /syncRecoveryQueue/{recoveryId} {
+      allow read, write: if false;
     }
   }
 }

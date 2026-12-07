@@ -274,6 +274,68 @@ export interface QuestArchiveRecord {
   updatedAtMs: number;
 }
 
+export type SessionProgressStage = 'pre' | 'pre_completed' | 'post' | 'survey' | 'completed';
+
+export interface CanvasProgressSnapshot {
+  stage: SimulationStage;
+  answeredByRoom: Record<RoomId, QuestionnaireAnswer[]>;
+  roomOrder: RoomId[];
+  elapsedMs: number;
+  moveTimeMs: number;
+  events: TelemetryEvent[];
+  samples: [number, number, number][];
+}
+
+export interface SessionProgressRecord {
+  accountKey: string;
+  stage: SessionProgressStage;
+  participant: string;
+  submissionId: string;
+  demographics: {
+    name: string;
+    age: number;
+    gender: GenderOption;
+    genderOther: string;
+    section: string;
+    consented: boolean;
+    consentTimestamp: string;
+  };
+  character: AvatarGender;
+  answeredCount: number;
+  answeredByRoom: Record<RoomId, QuestionnaireAnswer[]>;
+  roomOrder: RoomId[];
+  elapsedMs: number;
+  moveTimeMs: number;
+  part4Ratings: Record<string, LikertScore>;
+  part4SectionIndex: number;
+  part4ElapsedMs: number;
+  createdAtMs: number;
+  updatedAtMs: number;
+}
+
+export type ActivityLogEventType =
+  | 'entered_pre'
+  | 'completed_pre'
+  | 'entered_post'
+  | 'entered_survey'
+  | 'completed_post_survey';
+
+export interface ActivityLogRecord {
+  id: string;
+  eventType: ActivityLogEventType;
+  accountKey: string;
+  participant: string;
+  name: string;
+  section: string;
+  stage: SimulationStage;
+  answeredCount: number;
+  scorePercent: number;
+  surveyMean: number;
+  submissionId: string;
+  detail: string;
+  createdAtMs: number;
+}
+
 export function formatGenderDisplay(gender: GenderOption, genderOther?: string): string {
   if (gender === 'female') return 'Female';
   if (gender === 'male') return 'Male';

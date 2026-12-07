@@ -19,6 +19,7 @@ import {
   formatGenderDisplay,
   GenderOption,
   ParticipantAccount,
+  SessionProgressRecord,
   SimulationStage,
 } from '../types';
 
@@ -36,8 +37,13 @@ interface DemographicsLandingProps {
     name: string,
     options?: { includeArchived?: boolean }
   ) => Promise<ParticipantAccount | null>;
+  onLookupSessionProgress?: (nameOrKey: string) => Promise<SessionProgressRecord | null>;
   onSubmitPreRegistration: (data: DemographicsData) => void;
-  onResumePostAccount: (account: ParticipantAccount) => void;
+  onResumeInProgressPre?: (progress: SessionProgressRecord) => void;
+  onResumePostAccount: (
+    account: ParticipantAccount,
+    progress?: SessionProgressRecord | null
+  ) => void;
   onRetryModels?: () => void;
 }
 
@@ -52,7 +58,9 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
   onAvatarChange,
   onListAccounts,
   onLookupAccount,
+  onLookupSessionProgress,
   onSubmitPreRegistration,
+  onResumeInProgressPre,
   onResumePostAccount,
   onRetryModels,
 }) => {
@@ -68,6 +76,7 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
   );
   const [consented, setConsented] = useState(initialData?.consented ?? false);
   const [checkingName, setCheckingName] = useState(false);
+  const [foundPreProgress, setFoundPreProgress] = useState<SessionProgressRecord | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
@@ -77,9 +86,41 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
     }
   }, [lockedSectionSet, section]);
 
+  useEffect(() => {
+    if (activeStage !== 'pre' || !onLookupSessionProgress) {
+      setFoundPreProgress(null);
+      return;
+    }
+    const trimmed = name.trim();
+    if (trimmed.length < 2) {
+      setFoundPreProgress(null);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      try {
+        const progress = await onLookupSessionProgress(trimmed);
+        if (cancelled) return;
+        if (progress && progress.stage === 'pre' && progress.answeredCount > 0 && progress.answeredCount < 20) {
+          setFoundPreProgress(progress);
+        } else {
+          setFoundPreProgress(null);
+        }
+      } catch {
+        if (!cancelled) setFoundPreProgress(null);
+      }
+    }, 380);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [activeStage, name, onLookupSessionProgress]);
+
   const [loginName, setLoginName] = useState('');
   const [lookingUp, setLookingUp] = useState(false);
   const [foundAccount, setFoundAccount] = useState<ParticipantAccount | null>(null);
+  const [foundPostProgress, setFoundPostProgress] = useState<SessionProgressRecord | null>(null);
+  const [checkingPostProgress, setCheckingPostProgress] = useState(false);
   const [loginError, setLoginError] = useState<string | null>(null);
 
   const [registeredAccounts, setRegisteredAccounts] = useState<ParticipantAccount[]>([]);
@@ -181,15 +222,44 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
     activeEl?.scrollIntoView({ block: 'nearest' });
   }, [dropdownOpen, highlightedIndex]);
 
+  const fetchPostProgress = useCallback(
+    async (account: ParticipantAccount) => {
+      if (!onLookupSessionProgress || account.postCompleted) {
+        setFoundPostProgress(null);
+        return;
+      }
+      setCheckingPostProgress(true);
+      try {
+        const progress = await onLookupSessionProgress(account.accountKey);
+        if (
+          progress &&
+          (progress.stage === 'survey' ||
+            (progress.stage === 'post' && progress.answeredCount > 0 && progress.answeredCount < 20))
+        ) {
+          setFoundPostProgress(progress);
+        } else {
+          setFoundPostProgress(null);
+        }
+      } catch {
+        setFoundPostProgress(null);
+      } finally {
+        setCheckingPostProgress(false);
+      }
+    },
+    [onLookupSessionProgress]
+  );
+
   const selectAccount = useCallback(
     (account: ParticipantAccount) => {
       setLoginName(account.demographics.name);
       setFoundAccount(account);
+      setFoundPostProgress(null);
       setLoginError(null);
       setDropdownOpen(false);
       onAvatarChange(account.character);
+      void fetchPostProgress(account);
     },
-    [onAvatarChange]
+    [fetchPostProgress, onAvatarChange]
   );
 
   const handleSelectGender = (option: GenderOption) => {
@@ -207,6 +277,48 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
       setErrorMsg('Please enter your full name.');
       return;
     }
+
+    if (onLookupSessionProgress && onResumeInProgressPre) {
+      setErrorMsg(null);
+      setCheckingName(true);
+      try {
+        const [existing, existingProgress] = await Promise.all([
+          onLookupAccount(trimmedName, { includeArchived: true }),
+          onLookupSessionProgress(trimmedName),
+        ]);
+        if (existing) {
+          if (existing.archiveStatus === 'archived') {
+            setErrorMsg(
+              `"${existing.demographics.name}" is linked to an archived record. Please add a middle initial or suffix to register a new session.`
+            );
+          } else if (existing.postCompleted) {
+            setErrorMsg(
+              `"${existing.demographics.name}" has already completed both Pre-Simulation and Post-Simulation.`
+            );
+          } else {
+            setErrorMsg(
+              `"${existing.demographics.name}" is already registered for Pre-Simulation. Wait for your administrator to enable Post-Simulation mode.`
+            );
+          }
+          return;
+        }
+        if (
+          existingProgress &&
+          existingProgress.stage === 'pre' &&
+          existingProgress.answeredCount > 0 &&
+          existingProgress.answeredCount < 20
+        ) {
+          onResumeInProgressPre(existingProgress);
+          return;
+        }
+      } catch {
+        setErrorMsg('Unable to verify account availability right now. Please try again.');
+        return;
+      } finally {
+        setCheckingName(false);
+      }
+    }
+
     const parsedAge = Number(age);
     if (!age.trim() || !Number.isFinite(parsedAge) || parsedAge < 7 || parsedAge > 99) {
       setErrorMsg('Please enter a valid age between 7 and 99.');
@@ -229,31 +341,33 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
       return;
     }
 
-    setErrorMsg(null);
-    setCheckingName(true);
-    try {
-      const existing = await onLookupAccount(trimmedName, { includeArchived: true });
-      if (existing) {
-        if (existing.archiveStatus === 'archived') {
-          setErrorMsg(
-            `"${existing.demographics.name}" is linked to an archived record. Please add a middle initial or suffix to register a new session.`
-          );
-        } else if (existing.postCompleted) {
-          setErrorMsg(
-            `"${existing.demographics.name}" has already completed both Pre-Simulation and Post-Simulation.`
-          );
-        } else {
-          setErrorMsg(
-            `"${existing.demographics.name}" is already registered for Pre-Simulation. Wait for your administrator to enable Post-Simulation mode.`
-          );
+    if (!onLookupSessionProgress) {
+      setErrorMsg(null);
+      setCheckingName(true);
+      try {
+        const existing = await onLookupAccount(trimmedName, { includeArchived: true });
+        if (existing) {
+          if (existing.archiveStatus === 'archived') {
+            setErrorMsg(
+              `"${existing.demographics.name}" is linked to an archived record. Please add a middle initial or suffix to register a new session.`
+            );
+          } else if (existing.postCompleted) {
+            setErrorMsg(
+              `"${existing.demographics.name}" has already completed both Pre-Simulation and Post-Simulation.`
+            );
+          } else {
+            setErrorMsg(
+              `"${existing.demographics.name}" is already registered for Pre-Simulation. Wait for your administrator to enable Post-Simulation mode.`
+            );
+          }
+          return;
         }
+      } catch {
+        setErrorMsg('Unable to verify account availability right now. Please try again.');
         return;
+      } finally {
+        setCheckingName(false);
       }
-    } catch {
-      setErrorMsg('Unable to verify account availability right now. Please try again.');
-      return;
-    } finally {
-      setCheckingName(false);
     }
 
     onSubmitPreRegistration({
@@ -277,6 +391,7 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
     }
     setLoginError(null);
     setFoundAccount(null);
+    setFoundPostProgress(null);
     setLookingUp(true);
     try {
       const account = await onLookupAccount(trimmed, { includeArchived: false });
@@ -288,6 +403,7 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
       }
       setFoundAccount(account);
       onAvatarChange(account.character);
+      void fetchPostProgress(account);
     } catch {
       setLoginError('Unable to look up account right now. Please try again.');
     } finally {
@@ -368,6 +484,33 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                   required
                   className="w-full rounded-xl border border-slate-200 dark:border-[#2A4078] bg-[#F6F7FB] dark:bg-[#162856] px-3.5 py-2.5 text-xs sm:text-sm text-slate-900 dark:text-white placeholder:text-slate-400 dark:placeholder:text-slate-400 focus:bg-white dark:focus:bg-[#1C3268] focus:border-[#6D28D9] dark:focus:border-violet-400 focus:outline-none focus:ring-2 focus:ring-[#6D28D9]/15 transition-colors"
                 />
+                {foundPreProgress && onResumeInProgressPre && (
+                  <div className="mt-2.5 rounded-2xl border border-[#6D28D9]/30 dark:border-violet-400/40 bg-violet-50/90 dark:bg-[#162856] p-3.5 space-y-2.5 animate-deck-reveal">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <p className="text-xs font-bold text-[#6D28D9] dark:text-violet-300">
+                          Saved Pre-Simulation In Progress
+                        </p>
+                        <p className="text-xs text-slate-700 dark:text-slate-200 mt-0.5 truncate">
+                          {foundPreProgress.demographics.name} · {foundPreProgress.demographics.section}
+                          {foundPreProgress.participant ? ` · Code ${foundPreProgress.participant}` : ''}
+                        </p>
+                      </div>
+                      <span className="font-mono-tabular text-xs font-bold text-[#6D28D9] dark:text-violet-200 shrink-0">
+                        {foundPreProgress.answeredCount}/20 ({20 - foundPreProgress.answeredCount} left)
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!modelsLoaded || Boolean(modelsError)}
+                      onClick={() => onResumeInProgressPre(foundPreProgress)}
+                      className="tactile-tile w-full min-h-[40px] flex items-center justify-center gap-2 rounded-xl bg-[#6D28D9] border-b-[2px] border-[#4C1D95] px-4 py-2 text-xs font-semibold text-white hover:bg-[#5B21B6] disabled:opacity-60 whitespace-nowrap"
+                    >
+                      <span>Continue Pre-Simulation ({20 - foundPreProgress.answeredCount} questions left)</span>
+                      <ArrowRight className="w-3.5 h-3.5 shrink-0" />
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div>
@@ -646,7 +789,10 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                         setDropdownOpen(true);
                         setHighlightedIndex(0);
                         if (loginError) setLoginError(null);
-                        if (foundAccount) setFoundAccount(null);
+                        if (foundAccount) {
+                          setFoundAccount(null);
+                          setFoundPostProgress(null);
+                        }
                       }}
                       onKeyDown={(e) => {
                         if (e.key === 'ArrowDown') {
@@ -693,6 +839,7 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                           onClick={() => {
                             setLoginName('');
                             setFoundAccount(null);
+                            setFoundPostProgress(null);
                             setLoginError(null);
                             setHighlightedIndex(0);
                             setDropdownOpen(true);
@@ -885,27 +1032,70 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
 
                 {foundAccount.postCompleted ? (
                   <div className="rounded-xl bg-amber-50 dark:bg-amber-950/45 border border-transparent dark:border-amber-500/30 px-3.5 py-2.5 text-xs font-medium text-amber-900 dark:text-amber-100">
-                    Post-Simulation has already been completed (or is saved in this browser&apos;s Local Device Sync Queue). If Admin still shows Pre Only, open Admin → Local Device Sync Queue and tap Force Sync (Admin).
+                    Post-Simulation and Part IV Survey have already been completed for this participant.
                   </div>
                 ) : (
-                  <button
-                    type="button"
-                    disabled={!modelsLoaded || Boolean(modelsError)}
-                    onClick={() => onResumePostAccount(foundAccount)}
-                    className="tactile-tile w-full min-h-[46px] flex items-center justify-center gap-2 rounded-2xl bg-emerald-600 border-b-[3px] border-emerald-800 px-5 py-3 text-xs sm:text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-2"
-                  >
-                    {!modelsLoaded && !modelsError ? (
-                      <>
-                        <Loader2 className="w-4 h-4 animate-spin shrink-0" />
-                        <span>Loading 3D Characters…</span>
-                      </>
-                    ) : (
-                      <>
-                        <span>Continue to Post-Simulation</span>
-                        <ArrowRight className="w-4 h-4 shrink-0" />
-                      </>
+                  <div className="space-y-2.5">
+                    {checkingPostProgress && (
+                      <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-300">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-600 dark:text-emerald-300" />
+                        <span>Checking saved progress…</span>
+                      </div>
                     )}
-                  </button>
+                    {!checkingPostProgress && foundPostProgress?.stage === 'survey' && (
+                      <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/45 border border-emerald-200 dark:border-emerald-500/30 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-100">
+                        <span className="font-semibold">Post-Simulation (20/20) Completed · </span>
+                        Part IV Survey in progress ({Object.keys(foundPostProgress.part4Ratings).length}/20 rated ·{' '}
+                        {Math.max(0, 20 - Object.keys(foundPostProgress.part4Ratings).length)} left).
+                      </div>
+                    )}
+                    {!checkingPostProgress &&
+                      foundPostProgress?.stage === 'post' &&
+                      foundPostProgress.answeredCount > 0 &&
+                      foundPostProgress.answeredCount < 20 && (
+                        <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/45 border border-emerald-200 dark:border-emerald-500/30 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-100">
+                          <span className="font-semibold">Post-Simulation In Progress · </span>
+                          <span className="font-mono-tabular">
+                            {foundPostProgress.answeredCount}/20 answered ({20 - foundPostProgress.answeredCount} questions left)
+                          </span>
+                        </div>
+                      )}
+
+                    <button
+                      type="button"
+                      disabled={!modelsLoaded || Boolean(modelsError)}
+                      onClick={() => onResumePostAccount(foundAccount, foundPostProgress)}
+                      className="tactile-tile w-full min-h-[46px] flex items-center justify-center gap-2 rounded-2xl bg-emerald-600 border-b-[3px] border-emerald-800 px-5 py-3 text-xs sm:text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-2"
+                    >
+                      {!modelsLoaded && !modelsError ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                          <span>Loading 3D Characters…</span>
+                        </>
+                      ) : foundPostProgress?.stage === 'survey' ? (
+                        <>
+                          <span>
+                            Resume Part IV Survey ({Math.max(0, 20 - Object.keys(foundPostProgress.part4Ratings).length)} left)
+                          </span>
+                          <ArrowRight className="w-4 h-4 shrink-0" />
+                        </>
+                      ) : foundPostProgress?.stage === 'post' &&
+                        foundPostProgress.answeredCount > 0 &&
+                        foundPostProgress.answeredCount < 20 ? (
+                        <>
+                          <span>
+                            Continue Post-Simulation ({20 - foundPostProgress.answeredCount} questions left)
+                          </span>
+                          <ArrowRight className="w-4 h-4 shrink-0" />
+                        </>
+                      ) : (
+                        <>
+                          <span>Continue to Post-Simulation</span>
+                          <ArrowRight className="w-4 h-4 shrink-0" />
+                        </>
+                      )}
+                    </button>
+                  </div>
                 )}
               </div>
             )}
