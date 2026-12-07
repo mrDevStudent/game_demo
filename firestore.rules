@@ -139,9 +139,6 @@ service cloud.firestore {
           'moveTimeMs',
           'events',
           'samples',
-          'archiveStatus',
-          'adminNotes',
-          'editedBy',
           'createdAt',
           'updatedAt'
         ])
@@ -193,9 +190,9 @@ service cloud.firestore {
         && (data.events.size() == 0 || data.events[0] is map)
         && data.samples is list && data.samples.size() <= 1500
         && (data.samples.size() == 0 || data.samples[0] is map)
-        && (data.archiveStatus == 'active' || data.archiveStatus == 'archived')
-        && data.adminNotes is string && data.adminNotes.size() <= 1000
-        && data.editedBy is string && data.editedBy.size() <= 160
+        && (!('archiveStatus' in data) || (data.archiveStatus == 'active' || data.archiveStatus == 'archived'))
+        && (!('adminNotes' in data) || (data.adminNotes is string && data.adminNotes.size() <= 1000))
+        && (!('editedBy' in data) || (data.editedBy is string && data.editedBy.size() <= 160))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -301,6 +298,15 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidSyncRecoveryStatusUpdate(data) {
+      return data.keys().hasAll(['status', 'resolvedBy', 'updatedAt'])
+        && (data.status == 'pending' || data.status == 'resolved' || data.status == 'dismissed')
+        && data.resolvedBy is string && data.resolvedBy.size() <= 160
+        && (!('lastError' in data) || (data.lastError is string && data.lastError.size() <= 500))
+        && (!('lastAttemptAtMs' in data) || (data.lastAttemptAtMs is number && data.lastAttemptAtMs >= 0 && data.lastAttemptAtMs <= 9999999999999))
+        && data.updatedAt is timestamp;
+    }
+
     // 3. Admins allowlist (read own marker only; writes disabled from client)
     match /admins/{uid} {
       allow get: if isValidId(uid) && isSignedIn() && request.auth.uid == uid;
@@ -357,30 +363,41 @@ service cloud.firestore {
         && isValidAccountKey(accountKey)
         && isValidParticipantAccount(incoming())
         && incoming().accountKey == existing().accountKey
-        && incoming().participant == existing().participant
-        && incoming().preScorePercent == existing().preScorePercent
-        && incoming().preAnsweredCount == existing().preAnsweredCount
-        && incoming().preDurationMs == existing().preDurationMs
-        && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Admin edit, archive status sync, & queued recovery completion from Dashboard (evaluated first)
+          // Stage 2: Atomic Post-Simulation + Part IV Survey completion update (active accounts only; evaluated first so unauthenticated participants do not trigger isAdmin() path lookups)
           (
-            isAdmin()
-            && incoming().diff(existing()).affectedKeys().hasOnly(['demographics', 'character', 'archiveStatus', 'postCompleted', 'submissionId', 'updatedAt'])
-            && (incoming().submissionId == existing().submissionId || incoming().postCompleted == true)
+            incoming().participant == existing().participant
+            && incoming().submissionId == existing().submissionId
+            && incoming().demographics.name == existing().demographics.name
+            && incoming().demographics.age == existing().demographics.age
+            && incoming().demographics.gender == existing().demographics.gender
+            && (!('genderOther' in existing().demographics)
+              ? (!('genderOther' in incoming().demographics) || incoming().demographics.genderOther == '')
+              : ('genderOther' in incoming().demographics && incoming().demographics.genderOther == existing().demographics.genderOther))
+            && incoming().demographics.section == existing().demographics.section
+            && incoming().demographics.consented == existing().demographics.consented
+            && incoming().demographics.consentTimestamp == existing().demographics.consentTimestamp
+            && incoming().preScorePercent == existing().preScorePercent
+            && incoming().preAnsweredCount == existing().preAnsweredCount
+            && incoming().preDurationMs == existing().preDurationMs
+            && incoming().createdAt == existing().createdAt
+            && existing().postCompleted == false
+            && incoming().postCompleted == true
+            && (!('archiveStatus' in existing())
+              ? (!('archiveStatus' in incoming()) || incoming().archiveStatus == 'active')
+              : (existing().archiveStatus == 'active' && ('archiveStatus' in incoming()) && incoming().archiveStatus == 'active'))
+            && exists(/databases/$(database)/documents/questSubmissions/$(existing().submissionId))
           )
           ||
-          // Stage 2: Atomic Post-Simulation + Part IV Survey completion update (active accounts only)
+          // Admin edit, archive status sync, & queued recovery completion from Dashboard
           (
-            incoming().submissionId == existing().submissionId
-            && existing().postCompleted == false
-            && (!('archiveStatus' in existing()) || existing().archiveStatus == 'active')
-            && incoming().diff(existing()).affectedKeys().hasOnly(['postCompleted', 'character', 'updatedAt'])
-            && incoming().postCompleted == true
-            && incoming().demographics == existing().demographics
-            && existsAfter(/databases/$(database)/documents/questSubmissions/$(existing().submissionId))
-            && getAfter(/databases/$(database)/documents/questSubmissions/$(existing().submissionId)).data.stageStatus == 'completed'
+            isAdmin()
+            && (!('participant' in existing()) || !(existing().participant is string) || !existing().participant.matches('^[A-Z0-9]{6,12}$') || incoming().participant == existing().participant)
+            && (!('createdAt' in existing()) || !(existing().createdAt is timestamp) ? incoming().createdAt == request.time : incoming().createdAt == existing().createdAt)
+            && incoming().diff(existing()).addedKeys().hasOnly(['demographics', 'character', 'archiveStatus', 'postCompleted', 'submissionId', 'participant', 'preScorePercent', 'preAnsweredCount', 'preDurationMs', 'createdAt', 'updatedAt'])
+            && incoming().diff(existing()).changedKeys().hasOnly(['demographics', 'character', 'archiveStatus', 'postCompleted', 'submissionId', 'participant', 'preScorePercent', 'preAnsweredCount', 'preDurationMs', 'createdAt', 'updatedAt'])
+            && (!('submissionId' in existing()) || incoming().submissionId == existing().submissionId || incoming().postCompleted == true)
           )
         );
 
@@ -397,6 +414,9 @@ service cloud.firestore {
         && ('accountKey' in incoming())
         && isValidAccountKey(incoming().accountKey)
         && ('stageStatus' in incoming())
+        && ('archiveStatus' in incoming())
+        && ('adminNotes' in incoming())
+        && ('editedBy' in incoming())
         && incoming().archiveStatus == 'active'
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
@@ -428,24 +448,70 @@ service cloud.firestore {
 
       allow update: if isValidId(submissionId)
         && (
-          // Admin-only archive status toggle (supports legacy documents from older schema versions)
-          (
-            isAdmin()
-            && isValidArchiveStatusUpdate(incoming())
-            && incoming().diff(existing()).affectedKeys().hasOnly(['archiveStatus', 'editedBy', 'updatedAt'])
-            && incoming().editedBy.lower() == request.auth.token.email.lower()
-            && incoming().updatedAt == request.time
-          )
-          ||
           (
             isValidSubmissionPayload(incoming())
-            && incoming().participant == existing().participant
-            && incoming().createdAt == existing().createdAt
             && incoming().updatedAt == request.time
             && (
-              // Admin-only recovery completion update for queued Post-Sim + Survey submissions (evaluated before Stage 2)
+              // Stage 2: Atomic Post-Simulation + Part IV Survey completion update (evaluated first so unauthenticated participants do not trigger isAdmin() path lookups)
+              (
+                incoming().participant == existing().participant
+                && incoming().createdAt == existing().createdAt
+                && incoming().demographics.name == existing().demographics.name
+                && incoming().demographics.age == existing().demographics.age
+                && incoming().demographics.gender == existing().demographics.gender
+                && (!('genderOther' in existing().demographics)
+                  ? (!('genderOther' in incoming().demographics) || incoming().demographics.genderOther == '')
+                  : ('genderOther' in incoming().demographics && incoming().demographics.genderOther == existing().demographics.genderOther))
+                && incoming().demographics.section == existing().demographics.section
+                && incoming().demographics.consented == existing().demographics.consented
+                && incoming().demographics.consentTimestamp == existing().demographics.consentTimestamp
+                && (
+                  (('stageStatus' in existing()) && existing().stageStatus == 'pre_completed')
+                  || (
+                    !('stageStatus' in existing())
+                    && ('totalAnswered' in existing()) && existing().totalAnswered == 0
+                    && ('answers' in existing()) && existing().answers is list && existing().answers.size() == 0
+                  )
+                )
+                && ('stageStatus' in incoming())
+                && incoming().stageStatus == 'completed'
+                && (!('accountKey' in existing())
+                  ? (('accountKey' in incoming()) && isValidAccountKey(incoming().accountKey))
+                  : (('accountKey' in incoming()) && incoming().accountKey == existing().accountKey))
+                && (!('preDurationMs' in existing())
+                  ? !('preDurationMs' in incoming())
+                  : ('preDurationMs' in incoming() && incoming().preDurationMs == existing().preDurationMs))
+                && (!('preAnswers' in existing())
+                  ? !('preAnswers' in incoming())
+                  : ('preAnswers' in incoming() && incoming().preAnswers.size() == existing().preAnswers.size()))
+                && (!('distance' in existing())
+                  ? !('distance' in incoming())
+                  : ('distance' in incoming() && incoming().distance == existing().distance))
+                && incoming().totalAnswered == 20
+                && incoming().answers.size() == 20
+                && ('surveyDurationMs' in incoming())
+                && ('surveyResponses' in incoming())
+                && incoming().surveyResponses.size() == 20
+                && incoming().roomOrder.size() >= 1
+                && (!('archiveStatus' in existing())
+                  ? (!('archiveStatus' in incoming()) || incoming().archiveStatus == 'active')
+                  : (existing().archiveStatus == 'active' && ('archiveStatus' in incoming()) && incoming().archiveStatus == existing().archiveStatus))
+                && (!('adminNotes' in existing())
+                  ? (!('adminNotes' in incoming()) || incoming().adminNotes == '')
+                  : ('adminNotes' in incoming() && incoming().adminNotes == existing().adminNotes))
+                && (!('editedBy' in existing())
+                  ? (!('editedBy' in incoming()) || incoming().editedBy == '')
+                  : ('editedBy' in incoming() && incoming().editedBy == existing().editedBy))
+                && exists(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey))
+                && get(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey)).data.submissionId == submissionId
+                && get(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey)).data.postCompleted == false
+              )
+              ||
+              // Admin-only recovery completion update for queued Post-Sim + Survey submissions
               (
                 isAdmin()
+                && (!('participant' in existing()) || !(existing().participant is string) || !existing().participant.matches('^[A-Z0-9]{6,12}$') || incoming().participant == existing().participant)
+                && (!('createdAt' in existing()) || !(existing().createdAt is timestamp) ? incoming().createdAt == request.time : incoming().createdAt == existing().createdAt)
                 && (
                   !('accountKey' in existing())
                   || !isValidAccountKey(existing().accountKey)
@@ -454,6 +520,7 @@ service cloud.firestore {
                 && incoming().diff(existing()).addedKeys().hasOnly([
                   'accountKey',
                   'stageStatus',
+                  'participant',
                   'character',
                   'demographics',
                   'durationMs',
@@ -470,11 +537,13 @@ service cloud.firestore {
                   'archiveStatus',
                   'adminNotes',
                   'editedBy',
+                  'createdAt',
                   'updatedAt'
                 ])
                 && incoming().diff(existing()).changedKeys().hasOnly([
                   'accountKey',
                   'stageStatus',
+                  'participant',
                   'character',
                   'demographics',
                   'durationMs',
@@ -491,15 +560,24 @@ service cloud.firestore {
                   'archiveStatus',
                   'adminNotes',
                   'editedBy',
+                  'createdAt',
                   'updatedAt'
                 ])
                 && incoming().stageStatus == 'completed'
+                && ('archiveStatus' in incoming())
+                && ('adminNotes' in incoming())
+                && ('editedBy' in incoming())
                 && incoming().editedBy.lower() == request.auth.token.email.lower()
               )
               ||
               // Admin-only archive & correction update
               (
                 isAdmin()
+                && ('archiveStatus' in incoming())
+                && ('adminNotes' in incoming())
+                && ('editedBy' in incoming())
+                && incoming().participant == existing().participant
+                && incoming().createdAt == existing().createdAt
                 && (!('accountKey' in existing()) || ('accountKey' in incoming() && incoming().accountKey == existing().accountKey))
                 && (!('preDurationMs' in existing()) || ('preDurationMs' in incoming() && incoming().preDurationMs == existing().preDurationMs))
                 && incoming().diff(existing()).affectedKeys().hasOnly([
@@ -527,59 +605,16 @@ service cloud.firestore {
                 && (!('samples' in existing()) || incoming().samples == existing().samples)
                 && incoming().editedBy.lower() == request.auth.token.email.lower()
               )
-              ||
-              // Stage 2: Atomic Post-Simulation + Part IV Survey completion update
-              (
-                (
-                  (('stageStatus' in existing()) && existing().stageStatus == 'pre_completed')
-                  || (
-                    !('stageStatus' in existing())
-                    && ('totalAnswered' in existing()) && existing().totalAnswered == 0
-                    && ('answers' in existing()) && existing().answers is list && existing().answers.size() == 0
-                  )
-                )
-                && ('stageStatus' in incoming())
-                && incoming().stageStatus == 'completed'
-                && (!('accountKey' in existing())
-                  ? (('accountKey' in incoming()) && isValidAccountKey(incoming().accountKey))
-                  : (('accountKey' in incoming()) && incoming().accountKey == existing().accountKey))
-                && (!('preDurationMs' in existing()) || ('preDurationMs' in incoming() && incoming().preDurationMs == existing().preDurationMs))
-                && incoming().diff(existing()).affectedKeys().hasOnly([
-                  'accountKey',
-                  'stageStatus',
-                  'character',
-                  'durationMs',
-                  'surveyDurationMs',
-                  'totalAnswered',
-                  'roomOrder',
-                  'answers',
-                  'surveyResponses',
-                  'moveTimeMs',
-                  'events',
-                  'samples',
-                  'archiveStatus',
-                  'adminNotes',
-                  'editedBy',
-                  'updatedAt'
-                ])
-                && (!('preAnswers' in existing()) || ('preAnswers' in incoming() && incoming().preAnswers == existing().preAnswers))
-                && incoming().totalAnswered == 20
-                && incoming().answers.size() == 20
-                && ('surveyDurationMs' in incoming())
-                && ('surveyResponses' in incoming())
-                && incoming().surveyResponses.size() == 20
-                && incoming().roomOrder.size() >= 1
-                && incoming().demographics == existing().demographics
-                && (!('archiveStatus' in existing())
-                  ? incoming().archiveStatus == 'active'
-                  : (existing().archiveStatus == 'active' && incoming().archiveStatus == existing().archiveStatus))
-                && (!('adminNotes' in existing()) ? incoming().adminNotes == '' : incoming().adminNotes == existing().adminNotes)
-                && (!('editedBy' in existing()) ? incoming().editedBy == '' : incoming().editedBy == existing().editedBy)
-                && existsAfter(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey))
-                && getAfter(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey)).data.submissionId == submissionId
-                && getAfter(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey)).data.postCompleted == true
-              )
             )
+          )
+          ||
+          // Admin-only archive status toggle (supports legacy documents from older schema versions)
+          (
+            isAdmin()
+            && isValidArchiveStatusUpdate(incoming())
+            && incoming().diff(existing()).affectedKeys().hasOnly(['archiveStatus', 'editedBy', 'updatedAt'])
+            && incoming().editedBy.lower() == request.auth.token.email.lower()
+            && incoming().updatedAt == request.time
           )
         );
 
@@ -601,48 +636,86 @@ service cloud.firestore {
         && incoming().updatedAt == request.time;
 
       allow update: if isValidId(recoveryId)
-        && isValidSyncRecoveryItem(incoming())
-        && incoming().recoveryId == existing().recoveryId
-        && incoming().kind == existing().kind
-        && incoming().submissionId == existing().submissionId
-        && incoming().accountKey == existing().accountKey
-        && incoming().participant == existing().participant
-        && incoming().queuedAtMs == existing().queuedAtMs
-        && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          // Verified Admin resolving, dismissing, or re-opening a recovery queue item (evaluated first)
+          // Device update / re-open / auto-resolve (evaluated first so unauthenticated devices do not trigger isAdmin() path lookups)
+          (
+            isValidSyncRecoveryItem(incoming())
+            && incoming().recoveryId == existing().recoveryId
+            && incoming().kind == existing().kind
+            && incoming().submissionId == existing().submissionId
+            && incoming().accountKey == existing().accountKey
+            && incoming().participant == existing().participant
+            && incoming().character == existing().character
+            && incoming().preScorePercent == existing().preScorePercent
+            && incoming().preAnsweredCount == existing().preAnsweredCount
+            && incoming().preDurationMs == existing().preDurationMs
+            && incoming().preAnswers.size() == existing().preAnswers.size()
+            && incoming().durationMs == existing().durationMs
+            && incoming().surveyDurationMs == existing().surveyDurationMs
+            && incoming().totalAnswered == existing().totalAnswered
+            && incoming().roomOrder.size() == existing().roomOrder.size()
+            && incoming().answers.size() == existing().answers.size()
+            && incoming().surveyResponses.size() == existing().surveyResponses.size()
+            && incoming().moveTimeMs == existing().moveTimeMs
+            && incoming().events.size() == existing().events.size()
+            && incoming().samples.size() == existing().samples.size()
+            && incoming().queuedAtMs == existing().queuedAtMs
+            && incoming().createdAt == existing().createdAt
+            && (
+              // Device updating lastError/attempt metadata on an already-pending recovery record
+              (
+                existing().status == 'pending'
+                && incoming().status == 'pending'
+                && incoming().resolvedBy == ''
+              )
+              ||
+              // Device re-opening a dismissed/resolved recovery record when submission is not yet saved/completed on server
+              (
+                existing().status != 'pending'
+                && incoming().status == 'pending'
+                && incoming().resolvedBy == ''
+                && (
+                  (existing().kind == 'pre'
+                    && !exists(/databases/$(database)/documents/questSubmissions/$(existing().submissionId)))
+                  ||
+                  (existing().kind == 'post'
+                    && !(
+                      exists(/databases/$(database)/documents/questSubmissions/$(existing().submissionId))
+                      && get(/databases/$(database)/documents/questSubmissions/$(existing().submissionId)).data.stageStatus == 'completed'
+                    ))
+                )
+              )
+              ||
+              // Auto-resolve once the actual questSubmissions archive document is confirmed saved/completed on server
+              (
+                existing().status == 'pending'
+                && incoming().status == 'resolved'
+                && incoming().resolvedBy == 'auto_sync'
+                && incoming().lastError == existing().lastError
+                && incoming().lastAttemptAtMs == existing().lastAttemptAtMs
+                && incoming().reportedDeviceLabel == existing().reportedDeviceLabel
+                && (
+                  (existing().kind == 'pre'
+                    && exists(/databases/$(database)/documents/questSubmissions/$(existing().submissionId)))
+                  ||
+                  (existing().kind == 'post'
+                    && exists(/databases/$(database)/documents/questSubmissions/$(existing().submissionId))
+                    && get(/databases/$(database)/documents/questSubmissions/$(existing().submissionId)).data.stageStatus == 'completed')
+                )
+              )
+            )
+          )
+          ||
+          // Verified Admin resolving, dismissing, or re-opening a recovery queue item (supports legacy items)
           (
             isAdmin()
+            && isValidSyncRecoveryStatusUpdate(incoming())
             && (incoming().status == 'resolved' || incoming().status == 'dismissed' || incoming().status == 'pending')
             && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolvedBy', 'lastError', 'lastAttemptAtMs', 'updatedAt'])
             && (incoming().status == 'pending'
               ? incoming().resolvedBy == ''
               : incoming().resolvedBy.lower() == request.auth.token.email.lower())
-          )
-          ||
-          // Device updating lastError/attempt metadata on an already-pending recovery record
-          (
-            existing().status == 'pending'
-            && incoming().status == 'pending'
-            && incoming().resolvedBy == ''
-            && incoming().diff(existing()).affectedKeys().hasOnly(['lastError', 'lastAttemptAtMs', 'reportedDeviceLabel', 'updatedAt'])
-          )
-          ||
-          // Auto-resolve once the actual questSubmissions archive document is confirmed saved/completed on server
-          (
-            existing().status == 'pending'
-            && incoming().status == 'resolved'
-            && incoming().resolvedBy == 'auto_sync'
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'resolvedBy', 'updatedAt'])
-            && (
-              (existing().kind == 'pre'
-                && exists(/databases/$(database)/documents/questSubmissions/$(existing().submissionId)))
-              ||
-              (existing().kind == 'post'
-                && exists(/databases/$(database)/documents/questSubmissions/$(existing().submissionId))
-                && get(/databases/$(database)/documents/questSubmissions/$(existing().submissionId)).data.stageStatus == 'completed')
-            )
           )
         );
 

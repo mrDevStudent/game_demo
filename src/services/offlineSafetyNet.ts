@@ -58,6 +58,8 @@ export type PendingSyncItem =
       payload: PreSimulationResult;
       lastError?: string;
       lastAttemptAtMs?: number;
+      retryCount?: number;
+      nextRetryAtMs?: number;
     }
   | {
       id: string;
@@ -67,6 +69,8 @@ export type PendingSyncItem =
       account: ParticipantAccount;
       lastError?: string;
       lastAttemptAtMs?: number;
+      retryCount?: number;
+      nextRetryAtMs?: number;
     };
 
 function isStorageAvailable(): boolean {
@@ -206,17 +210,50 @@ export function enqueuePendingSync(item: PendingSyncItem): void {
   }
 }
 
+function isStructuralSyncError(errorMessage?: string): boolean {
+  if (!errorMessage) return false;
+  const lower = errorMessage.toLowerCase();
+  return (
+    lower.includes('missing or insufficient permissions') ||
+    lower.includes('duplicate name') ||
+    lower.includes('already registered') ||
+    lower.includes('was not found on server') ||
+    lower.includes('already marked completed') ||
+    lower.includes('already marked post-completed') ||
+    lower.includes('disallowed') ||
+    lower.includes('archived on server') ||
+    lower.includes('only recorded') ||
+    lower.includes('invalid accountkey') ||
+    lower.includes('invalid submissionid')
+  );
+}
+
+export function isPendingSyncItemDueForAutoRetry(
+  item: PendingSyncItem,
+  now = Date.now()
+): boolean {
+  if (typeof item.nextRetryAtMs !== 'number') return true;
+  return now >= item.nextRetryAtMs;
+}
+
 export function updatePendingSyncItemError(id: string, errorMessage?: string): void {
   if (!isStorageAvailable()) return;
   try {
     const queue = loadPendingSyncQueue();
     let changed = false;
+    const now = Date.now();
     const next = queue.map((item) => {
       if (item.id !== id) return item;
       changed = true;
+      const nextRetryCount = (item.retryCount ?? 0) + 1;
+      const backoffMs = isStructuralSyncError(errorMessage)
+        ? 10 * 60 * 1000
+        : Math.min(5 * 60 * 1000, 15 * 1000 * Math.pow(2, Math.min(4, nextRetryCount - 1)));
       return {
         ...item,
-        lastAttemptAtMs: Date.now(),
+        lastAttemptAtMs: now,
+        retryCount: nextRetryCount,
+        nextRetryAtMs: now + backoffMs,
         lastError: errorMessage ? errorMessage.slice(0, 300) : undefined,
       };
     });

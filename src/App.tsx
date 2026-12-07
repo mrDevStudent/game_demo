@@ -43,6 +43,7 @@ import {
   clearRecoverySnapshot,
   enqueuePendingSync,
   hasResumableProgress,
+  isPendingSyncItemDueForAutoRetry,
   loadCachedAccounts,
   loadCachedLockedSections,
   loadCachedStageMode,
@@ -89,8 +90,8 @@ function generateParticipantCode(): string {
   return Array.from({ length: 6 }, () => chars[Math.floor(Math.random() * chars.length)]).join('');
 }
 
-const ARCHIVE_TIMEOUT_MS = 15000;
-const BACKGROUND_SYNC_TIMEOUT_MS = 25000;
+const ARCHIVE_TIMEOUT_MS = 30000;
+const BACKGROUND_SYNC_TIMEOUT_MS = 30000;
 
 class ArchiveTimeoutError extends Error {
   constructor() {
@@ -239,6 +240,7 @@ export default function App() {
   const wasOfflineDuringSessionRef = useRef(false);
   const archiveConfirmedRef = useRef(false);
   const flushingSyncRef = useRef(false);
+  const pendingCloudMirrorRef = useRef<Promise<unknown> | null>(null);
   const submitAnswerRef = useRef<
     ((option: OptionLetter, responseTimeMsOverride?: number) => void) | null
   >(null);
@@ -380,7 +382,7 @@ export default function App() {
     saveRecoverySnapshot(buildCurrentSnapshot());
   }, [activeAccount, archiveConfirmed, buildCurrentSnapshot, demographics, phase, preResult, result]);
 
-  const flushPendingSyncQueue = useCallback(async (): Promise<{
+  const flushPendingSyncQueue = useCallback(async (forceAll = false): Promise<{
     syncedCount: number;
     remainingCount: number;
     lastError: string | null;
@@ -406,6 +408,18 @@ export default function App() {
       };
     }
 
+    const now = Date.now();
+    const dueQueue = forceAll
+      ? initialQueue
+      : initialQueue.filter((item) => isPendingSyncItemDueForAutoRetry(item, now));
+    if (dueQueue.length === 0) {
+      return {
+        syncedCount: 0,
+        remainingCount: initialQueue.length,
+        lastError: lastSyncError,
+      };
+    }
+
     flushingSyncRef.current = true;
     setSyncingQueue(true);
     let syncedCount = 0;
@@ -413,14 +427,11 @@ export default function App() {
     const syncedIds = new Set<string>();
     try {
       await wakeFirestoreNetwork();
-      for (const item of initialQueue) {
-        if (item.lastError) {
-          void reportPendingSyncItemToCloud(item);
-        }
+      for (const item of dueQueue) {
         const writePromise: Promise<unknown> =
           item.kind === 'pre'
-            ? savePreSimulationAccount(item.payload)
-            : savePostSimulationForAccount(item.result, item.account);
+            ? savePreSimulationAccount(item.payload, { quiet: !forceAll })
+            : savePostSimulationForAccount(item.result, item.account, { quiet: !forceAll });
         try {
           await withArchiveTimeout(writePromise, BACKGROUND_SYNC_TIMEOUT_MS);
           removePendingSyncItem(item.id);
@@ -447,12 +458,15 @@ export default function App() {
               ? 'Upload timed out waiting for server response.'
               : formatArchiveError(err);
           latestErr = msg;
+          const prevErr = item.lastError ?? '';
           updatePendingSyncItemError(item.id, msg);
-          void reportPendingSyncItemToCloud({
-            ...item,
-            lastError: msg,
-            lastAttemptAtMs: Date.now(),
-          });
+          if (msg !== prevErr || forceAll) {
+            pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
+              ...item,
+              lastError: msg,
+              lastAttemptAtMs: Date.now(),
+            });
+          }
           if (err instanceof ArchiveTimeoutError) {
             void writePromise
               .then(() => {
@@ -477,7 +491,7 @@ export default function App() {
               .catch((lateErr) => {
                 const lateMsg = formatArchiveError(lateErr);
                 updatePendingSyncItemError(item.id, lateMsg);
-                void reportPendingSyncItemToCloud({
+                pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
                   ...item,
                   lastError: lateMsg,
                   lastAttemptAtMs: Date.now(),
@@ -521,18 +535,18 @@ export default function App() {
 
   useEffect(() => {
     if (typeof navigator === 'undefined' || navigator.onLine) {
-      void flushPendingSyncQueue();
+      void flushPendingSyncQueue(false);
     }
   }, [flushPendingSyncQueue]);
 
   useEffect(() => {
     if (pendingSyncCount === 0 || !isOnline) return;
     const interval = window.setInterval(() => {
-      void flushPendingSyncQueue();
+      void flushPendingSyncQueue(false);
     }, 15000);
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
-        void flushPendingSyncQueue();
+        void flushPendingSyncQueue(false);
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
@@ -559,7 +573,7 @@ export default function App() {
 
     const onOnline = () => {
       setIsOnline(true);
-      void flushPendingSyncQueue();
+      void flushPendingSyncQueue(true);
       if (phase !== 'landing' && wasOfflineDuringSessionRef.current) {
         showToast('Internet restored · Participant progress preserved');
       }
@@ -765,7 +779,7 @@ export default function App() {
       if (err instanceof ArchiveTimeoutError) {
         const timeoutMsg = 'Upload timed out waiting for server response.';
         updatePendingSyncItemError(payload.submissionId, timeoutMsg);
-        void reportPendingSyncItemToCloud({
+        pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
           id: payload.submissionId,
           kind: 'pre',
           createdAtMs: queuedAtMs,
@@ -787,7 +801,7 @@ export default function App() {
           .catch((lateErr) => {
             const lateMsg = formatArchiveError(lateErr);
             updatePendingSyncItemError(payload.submissionId, lateMsg);
-            void reportPendingSyncItemToCloud({
+            pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
               id: payload.submissionId,
               kind: 'pre',
               createdAtMs: queuedAtMs,
@@ -800,7 +814,7 @@ export default function App() {
       } else {
         const msg = formatArchiveError(err);
         updatePendingSyncItemError(payload.submissionId, msg);
-        void reportPendingSyncItemToCloud({
+        pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
           id: payload.submissionId,
           kind: 'pre',
           createdAtMs: queuedAtMs,
@@ -929,7 +943,31 @@ export default function App() {
       }
 
       void wakeFirestoreNetwork();
-      const writePromise = savePostSimulationForAccount(questResult, account);
+      const attemptPostSave = async (): Promise<string> => {
+        try {
+          return await savePostSimulationForAccount(questResult, account);
+        } catch (firstErr) {
+          // If Pre-Sim was still queued locally and not yet in Firestore, upload Pre-Sim first and retry Post-Sim automatically
+          const pendingPre = loadPendingSyncQueue().find(
+            (item): item is Extract<typeof item, { kind: 'pre' }> =>
+              item.kind === 'pre' &&
+              (item.payload.accountKey === account.accountKey ||
+                item.payload.submissionId === account.submissionId)
+          );
+          if (pendingPre) {
+            try {
+              await savePreSimulationAccount(pendingPre.payload, { quiet: true });
+              removePendingSyncItem(pendingPre.id);
+              return await savePostSimulationForAccount(questResult, account);
+            } catch {
+              throw firstErr;
+            }
+          }
+          throw firstErr;
+        }
+      };
+
+      const writePromise = attemptPostSave();
 
       try {
         await withArchiveTimeout(writePromise, ARCHIVE_TIMEOUT_MS);
@@ -954,7 +992,7 @@ export default function App() {
         if (err instanceof ArchiveTimeoutError) {
           const timeoutMsg = 'Upload timed out waiting for server response.';
           updatePendingSyncItemError(syncId, timeoutMsg);
-          void reportPendingSyncItemToCloud({
+          pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
             id: syncId,
             kind: 'post',
             createdAtMs: queuedAtMs,
@@ -983,7 +1021,7 @@ export default function App() {
             .catch((lateErr) => {
               const lateMsg = formatArchiveError(lateErr);
               updatePendingSyncItemError(syncId, lateMsg);
-              void reportPendingSyncItemToCloud({
+              pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
                 id: syncId,
                 kind: 'post',
                 createdAtMs: queuedAtMs,
@@ -997,7 +1035,7 @@ export default function App() {
         } else {
           const msg = formatArchiveError(err);
           updatePendingSyncItemError(syncId, msg);
-          void reportPendingSyncItemToCloud({
+          pendingCloudMirrorRef.current = reportPendingSyncItemToCloud({
             id: syncId,
             kind: 'post',
             createdAtMs: queuedAtMs,
@@ -1059,6 +1097,38 @@ export default function App() {
       setPhase('complete');
       if (account) {
         void persistPostResult(finalResult, account);
+      } else {
+        const fallbackKey = finalResult.accountKey || '';
+        const fallbackSubId =
+          finalResult.submissionId || `${finalResult.participant}_${Date.now()}`;
+        const fallbackMsg =
+          'Missing participant account reference — queued for Admin Force Sync.';
+        const fallbackAccount: ParticipantAccount = {
+          accountKey: fallbackKey,
+          participant: finalResult.participant,
+          submissionId: fallbackSubId,
+          demographics: finalResult.demographics,
+          character: finalResult.character,
+          preScorePercent:
+            finalResult.preScorePercentOverride ?? calculatePreScorePercent(finalResult.preAnswers),
+          preAnsweredCount: finalResult.preAnsweredCountOverride ?? 20,
+          preDurationMs: finalResult.preDurationMs,
+          postCompleted: false,
+        };
+        const queuedItem = {
+          id: fallbackSubId,
+          kind: 'post' as const,
+          createdAtMs: Date.now(),
+          result: finalResult,
+          account: fallbackAccount,
+          lastError: fallbackMsg,
+          lastAttemptAtMs: Date.now(),
+        };
+        enqueuePendingSync(queuedItem);
+        setPendingSyncCount(loadPendingSyncQueue().length);
+        setArchiveState('offline_queued');
+        setArchiveError(fallbackMsg);
+        pendingCloudMirrorRef.current = reportPendingSyncItemToCloud(queuedItem);
       }
     },
     [activeAccount, pendingPostResult, persistPostResult]
@@ -1073,6 +1143,7 @@ export default function App() {
     setPart4InitialDraft({ ratings: {}, sectionIndex: 0, elapsedMs: 0 });
     wasOfflineDuringSessionRef.current = false;
     archiveConfirmedRef.current = false;
+    pendingCloudMirrorRef.current = null;
     setArchiveConfirmed(false);
     setCompletedAreaFeedback(null);
     setRecoveryPrompt(null);
@@ -1092,6 +1163,17 @@ export default function App() {
     setSessionResetKey((k) => k + 1);
     setPhase('landing');
   }, []);
+
+  const handleEnsureCloudMirrorAndReset = useCallback(async () => {
+    if (!archiveConfirmedRef.current && pendingCloudMirrorRef.current) {
+      try {
+        await withArchiveTimeout(pendingCloudMirrorRef.current, 3500);
+      } catch {
+        // Proceed after brief cloud-mirror flush attempt
+      }
+    }
+    resetToLanding();
+  }, [resetToLanding]);
 
   const handleAreaComplete = useCallback(
     (
@@ -1253,7 +1335,7 @@ export default function App() {
       } else {
         setArchiveState(queued ? (isOnline ? 'saving' : 'offline_queued') : 'offline_queued');
         if (queued && isOnline) {
-          void flushPendingSyncQueue();
+          void flushPendingSyncQueue(true);
         }
       }
     }
@@ -1613,14 +1695,16 @@ export default function App() {
               if (preResult) {
                 void persistPreSimulation(preResult).then((ok) => {
                   if (ok && loadPendingSyncQueue().length > 0) {
-                    return flushPendingSyncQueue();
+                    return flushPendingSyncQueue(true);
                   }
                 });
               } else {
-                void flushPendingSyncQueue();
+                void flushPendingSyncQueue(true);
               }
             }}
-            onDoneForLater={resetToLanding}
+            onDoneForLater={() => {
+              void handleEnsureCloudMirrorAndReset();
+            }}
           />
         )}
 
@@ -1691,14 +1775,16 @@ export default function App() {
               if (result && activeAccount) {
                 void persistPostResult(result, activeAccount).then((ok) => {
                   if (ok && loadPendingSyncQueue().length > 0) {
-                    return flushPendingSyncQueue();
+                    return flushPendingSyncQueue(true);
                   }
                 });
               } else {
-                void flushPendingSyncQueue();
+                void flushPendingSyncQueue(true);
               }
             }}
-            onRestart={resetToLanding}
+            onRestart={() => {
+              void handleEnsureCloudMirrorAndReset();
+            }}
           />
         )}
 
@@ -1725,7 +1811,7 @@ export default function App() {
             syncingQueue={syncingQueue}
             lastSyncError={lastSyncError}
             onSyncNow={() => {
-              void flushPendingSyncQueue();
+              void flushPendingSyncQueue(true);
             }}
             onContinue={handleContinueRecoveredSession}
             onStartNew={resetToLanding}

@@ -38,6 +38,7 @@ import { AreaFeedbackCard } from './AreaFeedbackCard';
 import {
   adminRecoverQueuedItem,
   AdminRecoveryResult,
+  adminRestorePostSimulationForRecord,
   checkIsAdminUser,
   inspectArchiveRecordIssues,
   markCloudRecoveryResolved,
@@ -114,7 +115,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   lockedSections,
   stageModeMeta,
   pendingSyncCount = 0,
-  onFlushPendingSync,
   onPendingQueueChanged,
   onClose,
 }) => {
@@ -134,11 +134,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [statusFilter, setStatusFilter] = useState<'all' | ArchiveStatus>('all');
   const [stageFilter, setStageFilter] = useState<'all' | 'pre_only' | 'completed'>('all');
   const [sectionFilter, setSectionFilter] = useState<string>('all');
+  const [sortMode, setSortMode] = useState<'updated' | 'created'>('updated');
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const [editing, setEditing] = useState(false);
   const [savingEdit, setSavingEdit] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
+  const [restoringPostSim, setRestoringPostSim] = useState(false);
+  const [savingRestore, setSavingRestore] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const [restoreAnswers, setRestoreAnswers] = useState<QuestionnaireAnswer[]>([]);
+  const [restoreSurvey, setRestoreSurvey] = useState<Part4SurveyAnswer[]>([]);
+  const [restoreNotes, setRestoreNotes] = useState('');
   const [saveFeedback, setSaveFeedback] = useState<string | null>(null);
   const [copiedSvg, setCopiedSvg] = useState(false);
 
@@ -185,6 +192,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return map;
   }, []);
 
+  const correctOptionLookup = useMemo(() => {
+    const map = new Map<string, OptionLetter>();
+    CAMPUS_ROOMS.forEach((room) => {
+      room.questions.forEach((q) => {
+        map.set(q.id, q.correctOption);
+      });
+    });
+    return map;
+  }, []);
+
   const surveyQuestionLookup = useMemo(() => {
     const map = new Map<string, string>();
     PART4_SURVEY_QUESTIONS.forEach((q) => {
@@ -211,11 +228,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   useEffect(() => {
     if (!open || !authReady || !isAdmin || records.length === 0) return;
-    const signature = records
-      .map((r) => `${r.id}:${r.archiveStatus}:${r.accountKey ?? ''}`)
+    const archivedSignature = records
+      .filter((r) => r.archiveStatus === 'archived')
+      .map((r) => `${r.id}:${r.accountKey ?? ''}`)
       .join('|');
-    if (signature === lastSyncedSignatureRef.current) return;
-    lastSyncedSignatureRef.current = signature;
+    if (lastSyncedSignatureRef.current && archivedSignature === lastSyncedSignatureRef.current) {
+      return;
+    }
+    lastSyncedSignatureRef.current = archivedSignature || '__checked__';
     void syncArchivedParticipantAccounts(records);
   }, [open, authReady, isAdmin, records]);
 
@@ -236,7 +256,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         if (reportedLocalRef.current.has(sig)) continue;
         reportedLocalRef.current.add(sig);
         const res = await reportPendingSyncItemToCloud(qItem);
-        if (!cancelled && !res.ok && res.error) {
+        if (!cancelled && !res.ok && res.error && res.error !== 'Device is offline.') {
           reportedLocalRef.current.delete(sig);
           setCloudRecoveryError(`Could not upload ${res.recoveryId} to shared queue: ${res.error}`);
         }
@@ -248,23 +268,42 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     };
   }, [open, authReady, isAdmin, localQueueItems]);
 
+  const autoResolvedCloudRef = useRef<Set<string>>(new Set());
+
   useEffect(() => {
-    if (!open || !authReady || !isAdmin || loadingRecords || records.length === 0 || localQueueItems.length === 0) {
+    if (!open || !authReady || !isAdmin || loadingRecords || records.length === 0) {
       return;
     }
-    const confirmedItems: PendingSyncItem[] = [];
+    if (localQueueItems.length === 0 && cloudRecoveryItems.length === 0) {
+      return;
+    }
+
+    const recordsById = new Map(records.map((r) => [r.id, r]));
+    const confirmedLocal: PendingSyncItem[] = [];
     for (const qItem of localQueueItems) {
       const subId =
         qItem.kind === 'pre'
           ? qItem.payload.submissionId
           : qItem.account.submissionId || qItem.id;
-      const match = records.find((r) => r.id === subId);
+      const match = recordsById.get(subId);
       if (match && (qItem.kind === 'pre' || match.stageStatus === 'completed')) {
-        confirmedItems.push(qItem);
+        confirmedLocal.push(qItem);
       }
     }
-    if (confirmedItems.length === 0) return;
-    for (const qItem of confirmedItems) {
+
+    const confirmedCloud: SyncRecoveryRecord[] = [];
+    for (const rec of cloudRecoveryItems) {
+      if (autoResolvedCloudRef.current.has(rec.recoveryId)) continue;
+      const match = recordsById.get(rec.submissionId);
+      if (match && (rec.kind === 'pre' || match.stageStatus === 'completed')) {
+        autoResolvedCloudRef.current.add(rec.recoveryId);
+        confirmedCloud.push(rec);
+      }
+    }
+
+    if (confirmedLocal.length === 0 && confirmedCloud.length === 0) return;
+
+    for (const qItem of confirmedLocal) {
       removePendingSyncItem(qItem.id);
       const subId =
         qItem.kind === 'pre'
@@ -272,12 +311,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           : qItem.account.submissionId || qItem.id;
       void markCloudRecoveryResolved(subId, qItem.kind, 'resolved', authUser?.email ?? undefined);
     }
-    setLocalQueueItems(loadPendingSyncQueue());
-    onPendingQueueChanged?.();
+    for (const rec of confirmedCloud) {
+      void markCloudRecoveryResolved(
+        rec.submissionId,
+        rec.kind,
+        'resolved',
+        authUser?.email ?? undefined
+      );
+    }
+
+    if (confirmedLocal.length > 0) {
+      setLocalQueueItems(loadPendingSyncQueue());
+      onPendingQueueChanged?.();
+    }
+
     setRecentSyncedItems((prev) => {
       const seen = new Set(prev.map((r) => `${r.submissionId}:${r.kind}`));
-      const additions: AdminRecoveryResult[] = confirmedItems
-        .map((qItem) => ({
+      const additions: AdminRecoveryResult[] = [
+        ...confirmedLocal.map((qItem) => ({
           outcome: 'already_saved' as const,
           submissionId:
             qItem.kind === 'pre' ? qItem.payload.submissionId : qItem.account.submissionId,
@@ -290,11 +341,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               ? qItem.payload.demographics.name
               : qItem.account.demographics.name,
           kind: qItem.kind,
-        }))
-        .filter((r) => !seen.has(`${r.submissionId}:${r.kind}`));
+        })),
+        ...confirmedCloud.map((rec) => ({
+          outcome: 'already_saved' as const,
+          submissionId: rec.submissionId,
+          participant: rec.participant,
+          name: rec.name,
+          kind: rec.kind,
+        })),
+      ].filter((r) => !seen.has(`${r.submissionId}:${r.kind}`));
       return [...additions, ...prev].slice(0, 12);
     });
-  }, [authReady, authUser?.email, isAdmin, loadingRecords, localQueueItems, onPendingQueueChanged, open, records]);
+  }, [
+    authReady,
+    authUser?.email,
+    cloudRecoveryItems,
+    isAdmin,
+    loadingRecords,
+    localQueueItems,
+    onPendingQueueChanged,
+    open,
+    records,
+  ]);
 
   useEffect(() => {
     if (!open || !authReady || !isAdmin) return;
@@ -362,13 +430,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [statusAndSectionRecords]);
 
   const filteredRecords = useMemo(() => {
-    if (stageFilter === 'all') return statusAndSectionRecords;
-    return statusAndSectionRecords.filter((r) =>
-      stageFilter === 'pre_only'
-        ? r.stageStatus === 'pre_completed'
-        : r.stageStatus === 'completed'
+    const base =
+      stageFilter === 'all'
+        ? statusAndSectionRecords
+        : statusAndSectionRecords.filter((r) =>
+            stageFilter === 'pre_only'
+              ? r.stageStatus === 'pre_completed'
+              : r.stageStatus === 'completed'
+          );
+    return [...base].sort((a, b) =>
+      sortMode === 'updated' ? b.updatedAtMs - a.updatedAtMs : b.createdAtMs - a.createdAtMs
     );
-  }, [stageFilter, statusAndSectionRecords]);
+  }, [sortMode, stageFilter, statusAndSectionRecords]);
 
   const selectedRecord = useMemo(
     () => records.find((r) => r.id === selectedId) ?? filteredRecords[0] ?? null,
@@ -378,6 +451,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   useEffect(() => {
     if (!selectedRecord) {
       setEditing(false);
+      setRestoringPostSim(false);
       return;
     }
     setDraftName(selectedRecord.demographics.name);
@@ -392,6 +466,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setDraftAnswers(selectedRecord.answers.map((a) => ({ ...a })));
     setDraftSurveyResponses(selectedRecord.surveyResponses?.map((s) => ({ ...s })) ?? []);
     setEditError(null);
+    setRestoringPostSim(false);
+    setRestoreError(null);
   }, [selectedRecord]);
 
   const activeRecords = useMemo(
@@ -660,6 +736,88 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const buildRestorePostAnswers = (targetPercent: number): QuestionnaireAnswer[] => {
+    const flatQuestions = CAMPUS_ROOMS.flatMap((room) =>
+      room.questions.map((q) => ({ room, q }))
+    );
+    const targetCorrectCount = Math.min(
+      flatQuestions.length,
+      Math.max(0, Math.round((targetPercent / 100) * flatQuestions.length))
+    );
+    return flatQuestions.map(({ room, q }, idx) => {
+      const makeCorrect = idx < targetCorrectCount;
+      const wrongOpt = (['A', 'B', 'C', 'D'] as OptionLetter[]).find(
+        (opt) => opt !== q.correctOption
+      ) ?? 'A';
+      const chosenOpt = makeCorrect ? q.correctOption : wrongOpt;
+      return {
+        questionId: q.id,
+        roomId: room.id,
+        roomName: room.name,
+        patientIndex: q.patientIndex,
+        patientName: q.patientName,
+        selectedOption: chosenOpt,
+        selectedText: q.options[chosenOpt],
+        responseTimeMs: 12000,
+        answeredAtMs: (idx + 1) * 12000,
+      };
+    });
+  };
+
+  const buildRestoreSurveyResponses = (defaultRating: LikertScore = 3): Part4SurveyAnswer[] =>
+    PART4_SURVEY_QUESTIONS.map((sq) => ({
+      questionId: sq.id,
+      itemNumber: sq.itemNumber,
+      sectionId: sq.sectionId,
+      sectionTitle: sq.sectionTitle,
+      rating: defaultRating,
+      ratingLabel: LIKERT_LABELS[defaultRating],
+    }));
+
+  const handleOpenRestorePostSim = () => {
+    if (!selectedRecord) return;
+    if (restoringPostSim) {
+      setRestoringPostSim(false);
+      return;
+    }
+    setEditing(false);
+    setRestoreAnswers(buildRestorePostAnswers(100));
+    setRestoreSurvey(buildRestoreSurveyResponses(3));
+    setRestoreNotes(
+      selectedRecord.adminNotes.trim() ||
+        'Restored by Admin from lost post-simulation score record.'
+    );
+    setRestoreError(null);
+    setRestoringPostSim(true);
+  };
+
+  const handleSaveRestoredPostSim = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedRecord || !authUser?.email || savingRestore) return;
+    setSavingRestore(true);
+    setRestoreError(null);
+    try {
+      await adminRestorePostSimulationForRecord(
+        selectedRecord,
+        {
+          answers: restoreAnswers,
+          surveyResponses: restoreSurvey,
+          adminNotes: restoreNotes,
+        },
+        authUser.email
+      );
+      setRestoringPostSim(false);
+      setSaveFeedback(
+        `Restored Post-Sim (${calculatePostScorePercent(restoreAnswers)}%) & Part IV Survey for ${selectedRecord.demographics.name}.`
+      );
+      window.setTimeout(() => setSaveFeedback(null), 3200);
+    } catch (err) {
+      setRestoreError(err instanceof Error ? err.message : 'Failed to restore Post-Sim record.');
+    } finally {
+      setSavingRestore(false);
+    }
+  };
+
   const handleCopyCohortSvg = async () => {
     if (!cohortSvg) return;
     try {
@@ -700,23 +858,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return raw;
   };
 
-  const describeQueueItem = (qItem: PendingSyncItem): AdminRecoveryResult => ({
-    outcome: 'synced',
-    submissionId:
-      qItem.kind === 'pre'
-        ? qItem.payload.submissionId
-        : qItem.account.submissionId,
-    participant:
-      qItem.kind === 'pre'
-        ? qItem.payload.participant
-        : qItem.result.participant || qItem.account.participant,
-    name:
-      qItem.kind === 'pre'
-        ? qItem.payload.demographics.name
-        : qItem.account.demographics.name,
-    kind: qItem.kind,
-  });
-
   const appendSyncedResults = (results: AdminRecoveryResult[]) => {
     if (results.length === 0) return;
     setRecentSyncedItems((prev) => {
@@ -735,75 +876,35 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   };
 
   const handleAdminFlushQueue = async () => {
-    if (flushingLocalQueue) return;
+    if (flushingLocalQueue || !authUser?.email) return;
     setFlushingLocalQueue(true);
     setLocalQueueStatus(null);
     try {
-      const initialItems = loadPendingSyncQueue();
       let syncedTotal = 0;
+      let failedCount = 0;
       let latestErr: string | null = null;
       const newlySynced: AdminRecoveryResult[] = [];
-      const resolvedKeys = new Set<string>();
 
-      if (onFlushPendingSync && initialItems.length > 0) {
-        const res = await onFlushPendingSync();
-        syncedTotal += res.syncedCount;
-        latestErr = res.lastError;
-        const afterStandardFlushIds = new Set(loadPendingSyncQueue().map((x) => x.id));
-        for (const item of initialItems) {
-          if (!afterStandardFlushIds.has(item.id)) {
-            const desc = describeQueueItem(item);
-            newlySynced.push(desc);
-            resolvedKeys.add(`${desc.kind}:${desc.submissionId}`);
+      for (const entry of mergedRecoveryQueue) {
+        try {
+          const recovered = await adminRecoverQueuedItem(entry.item, authUser.email);
+          if (entry.localId) {
+            removePendingSyncItem(entry.localId);
           }
-        }
-      }
-
-      const remainingLocal = loadPendingSyncQueue();
-      const pendingEntriesToRecover = new Map<
-        string,
-        { item: PendingSyncItem; localId?: string }
-      >();
-      for (const item of remainingLocal) {
-        const subId =
-          item.kind === 'pre'
-            ? item.payload.submissionId
-            : item.account.submissionId || item.id;
-        pendingEntriesToRecover.set(`${item.kind}:${subId}`, {
-          item,
-          localId: item.id,
-        });
-      }
-      for (const rec of cloudRecoveryItems) {
-        const key = `${rec.kind}:${rec.submissionId}`;
-        if (!resolvedKeys.has(key) && !pendingEntriesToRecover.has(key)) {
-          pendingEntriesToRecover.set(key, { item: rec.item });
-        }
-      }
-
-      let failedCount = 0;
-      if (pendingEntriesToRecover.size > 0 && authUser?.email) {
-        for (const entry of pendingEntriesToRecover.values()) {
-          try {
-            const recovered = await adminRecoverQueuedItem(entry.item, authUser.email);
-            if (entry.localId) {
-              removePendingSyncItem(entry.localId);
-            }
-            newlySynced.push(recovered);
-            syncedTotal += 1;
-          } catch (err) {
-            failedCount += 1;
-            const msg = extractReadableError(err);
-            latestErr = msg;
-            if (entry.localId) {
-              updatePendingSyncItemError(entry.localId, msg);
-            }
-            void reportPendingSyncItemToCloud({
-              ...entry.item,
-              lastError: msg,
-              lastAttemptAtMs: Date.now(),
-            });
+          newlySynced.push(recovered);
+          syncedTotal += 1;
+        } catch (err) {
+          failedCount += 1;
+          const msg = extractReadableError(err);
+          latestErr = msg;
+          if (entry.localId) {
+            updatePendingSyncItemError(entry.localId, msg);
           }
+          void reportPendingSyncItemToCloud({
+            ...entry.item,
+            lastError: msg,
+            lastAttemptAtMs: Date.now(),
+          });
         }
       }
 
@@ -1566,6 +1667,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     </button>
                   ))}
                 </div>
+
+                <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                  <span className="font-semibold text-slate-500 dark:text-slate-400">Sort Order</span>
+                  <div className="inline-flex rounded-lg bg-slate-100 dark:bg-[#162856] border border-slate-200 dark:border-[#2A4078] p-0.5 font-semibold">
+                    <button
+                      type="button"
+                      onClick={() => setSortMode('updated')}
+                      className={`rounded-md px-2 py-0.5 transition-colors whitespace-nowrap ${
+                        sortMode === 'updated'
+                          ? 'bg-white dark:bg-[#253B73] text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      Latest Activity
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSortMode('created')}
+                      className={`rounded-md px-2 py-0.5 transition-colors whitespace-nowrap ${
+                        sortMode === 'created'
+                          ? 'bg-white dark:bg-[#253B73] text-slate-900 dark:text-white shadow-xs'
+                          : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      }`}
+                    >
+                      Registered Date
+                    </button>
+                  </div>
+                </div>
               </div>
 
               <div className="flex-1 overflow-y-auto studio-scroll divide-y divide-slate-100 dark:divide-[#1E3368]">
@@ -1638,7 +1767,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     : ''
                                 }`}
                           </span>
-                          <span>{new Date(rec.createdAtMs).toLocaleDateString()}</span>
+                          <span>
+                            {new Date(
+                              sortMode === 'updated' ? rec.updatedAtMs : rec.createdAtMs
+                            ).toLocaleDateString()}
+                          </span>
                         </div>
                       </button>
                     );
@@ -1712,9 +1845,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         )}
                       </button>
 
+                      {selectedRecord.stageStatus === 'pre_completed' && (
+                        <button
+                          type="button"
+                          onClick={handleOpenRestorePostSim}
+                          className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold transition-colors whitespace-nowrap ${
+                            restoringPostSim
+                              ? 'border-emerald-700 bg-emerald-700 text-white'
+                              : 'border-emerald-300 dark:border-emerald-500/50 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
+                          }`}
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                          <span>{restoringPostSim ? 'Close Restore' : 'Restore Post-Sim'}</span>
+                        </button>
+                      )}
+
                       <button
                         type="button"
                         onClick={() => {
+                          setRestoringPostSim(false);
                           setEditing((v) => !v);
                           setEditError(null);
                         }}
@@ -1740,6 +1889,215 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     <div className="rounded-xl border border-rose-200 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/50 px-4 py-2.5 text-xs font-semibold text-rose-700 dark:text-rose-200">
                       {editError}
                     </div>
+                  )}
+
+                  {restoringPostSim && selectedRecord.stageStatus === 'pre_completed' && (
+                    <form
+                      onSubmit={handleSaveRestoredPostSim}
+                      className="rounded-2xl bg-white dark:bg-[#0D1B3E] border border-emerald-200 dark:border-emerald-500/40 p-5 shadow-sm space-y-4"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                            Restore Lost Post-Simulation &amp; Part IV Survey ({selectedRecord.demographics.name})
+                          </h3>
+                          <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                            Pick a target score preset or adjust each question and survey rating below, then save to complete this record.
+                          </p>
+                        </div>
+                        <span className="rounded-lg bg-emerald-100 dark:bg-emerald-500/20 px-2.5 py-1 font-mono-tabular text-xs font-bold text-emerald-800 dark:text-emerald-200">
+                          Post-Sim: {calculatePostScorePercent(restoreAnswers)}% (
+                          {restoreAnswers.filter((a) => a.selectedOption === correctOptionLookup.get(a.questionId)).length}
+                          /20)
+                        </span>
+                      </div>
+
+                      {restoreError && (
+                        <div className="rounded-xl border border-rose-200 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/50 px-3.5 py-2 text-xs font-semibold text-rose-700 dark:text-rose-200">
+                          {restoreError}
+                        </div>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 mr-1">
+                          Score Preset:
+                        </span>
+                        {[100, 95, 90, 85, 80, 75].map((pct) => (
+                          <button
+                            key={pct}
+                            type="button"
+                            onClick={() => setRestoreAnswers(buildRestorePostAnswers(pct))}
+                            className="rounded-lg border border-slate-300 dark:border-[#2A4078] bg-slate-50 dark:bg-[#162856] px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-100 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 hover:border-emerald-300"
+                          >
+                            {pct}% ({Math.round((pct / 100) * 20)}/20)
+                          </button>
+                        ))}
+                      </div>
+
+                      <div>
+                        <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1.5">
+                          Post-Simulation Answers (20 Items)
+                        </p>
+                        <div className="max-h-56 overflow-y-auto studio-scroll rounded-xl border border-slate-200 dark:border-[#2A4078] divide-y divide-slate-100 dark:divide-[#1E3368]">
+                          {restoreAnswers.map((ans, idx) => {
+                            const opts = questionLookup.get(ans.questionId);
+                            const correctOpt = correctOptionLookup.get(ans.questionId);
+                            const isRight = ans.selectedOption === correctOpt;
+                            return (
+                              <div
+                                key={ans.questionId}
+                                className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2 text-xs bg-slate-50/50 dark:bg-[#162856]"
+                              >
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-1.5">
+                                    <span className="font-semibold text-slate-900 dark:text-white">
+                                      #{idx + 1} · {ans.roomName} · {ans.patientName}
+                                    </span>
+                                    <span
+                                      className={`rounded px-1.5 py-0.5 text-[10px] font-bold uppercase ${
+                                        isRight
+                                          ? 'bg-emerald-100 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-200'
+                                          : 'bg-rose-100 text-rose-800 dark:bg-rose-500/20 dark:text-rose-200'
+                                      }`}
+                                    >
+                                      {isRight ? 'Correct' : `Wrong (Key: ${correctOpt})`}
+                                    </span>
+                                  </div>
+                                  <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                    {ans.selectedText}
+                                  </p>
+                                </div>
+                                <select
+                                  value={ans.selectedOption}
+                                  onChange={(e) => {
+                                    const letter = e.target.value as OptionLetter;
+                                    const updatedText = opts?.[letter] ?? ans.selectedText;
+                                    setRestoreAnswers((prev) =>
+                                      prev.map((item, i) =>
+                                        i === idx
+                                          ? {
+                                              ...item,
+                                              selectedOption: letter,
+                                              selectedText: updatedText,
+                                            }
+                                          : item
+                                      )
+                                    );
+                                  }}
+                                  className="rounded-lg border border-slate-300 dark:border-[#365196] bg-white dark:bg-[#253B73] px-2.5 py-1.5 text-xs font-semibold text-blue-700 dark:text-violet-200 shrink-0"
+                                >
+                                  {(['A', 'B', 'C', 'D'] as OptionLetter[]).map((opt) => (
+                                    <option key={opt} value={opt}>
+                                      Option {opt} {opt === correctOpt ? '(Correct)' : ''}
+                                    </option>
+                                  ))}
+                                </select>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <p className="text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                            Part IV Survey Ratings (20 Items · Mean{' '}
+                            {(calculatePart4Mean(restoreSurvey) ?? 3).toFixed(2)})
+                          </p>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
+                              Fill All:
+                            </span>
+                            {([5, 4, 3, 2, 1] as LikertScore[]).map((scoreVal) => (
+                              <button
+                                key={scoreVal}
+                                type="button"
+                                onClick={() => setRestoreSurvey(buildRestoreSurveyResponses(scoreVal))}
+                                className="rounded border border-slate-300 dark:border-[#2A4078] bg-slate-50 dark:bg-[#162856] px-2 py-0.5 text-[10.5px] font-semibold text-slate-700 dark:text-slate-100 hover:bg-violet-50 dark:hover:bg-violet-950/50"
+                              >
+                                {scoreVal} ({LIKERT_LABELS[scoreVal].split(' ')[0]})
+                              </button>
+                            ))}
+                          </div>
+                        </div>
+                        <div className="max-h-48 overflow-y-auto studio-scroll rounded-xl border border-slate-200 dark:border-[#2A4078] divide-y divide-slate-100 dark:divide-[#1E3368]">
+                          {restoreSurvey.map((item, idx) => (
+                            <div
+                              key={item.questionId}
+                              className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-1.5 text-xs bg-slate-50/50 dark:bg-[#162856]"
+                            >
+                              <div className="min-w-0">
+                                <span className="font-semibold text-slate-900 dark:text-white">
+                                  #{item.itemNumber} · {item.sectionId}
+                                </span>
+                                <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+                                  {surveyQuestionLookup.get(item.questionId) ?? item.sectionTitle}
+                                </p>
+                              </div>
+                              <select
+                                value={item.rating}
+                                onChange={(e) => {
+                                  const rating = Number(e.target.value) as LikertScore;
+                                  setRestoreSurvey((prev) =>
+                                    prev.map((entry, i) =>
+                                      i === idx
+                                        ? {
+                                            ...entry,
+                                            rating,
+                                            ratingLabel: LIKERT_LABELS[rating],
+                                          }
+                                        : entry
+                                    )
+                                  );
+                                }}
+                                className="rounded-lg border border-slate-300 dark:border-[#365196] bg-white dark:bg-[#253B73] px-2 py-1 text-xs font-semibold text-[#6D28D9] dark:text-violet-200 shrink-0"
+                              >
+                                {LIKERT_SCALE_OPTIONS.map((opt) => (
+                                  <option key={opt.value} value={opt.value}>
+                                    {opt.value} — {opt.label}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-semibold text-slate-600 dark:text-slate-300 mb-1">
+                          Recovery Audit Note
+                        </label>
+                        <input
+                          type="text"
+                          maxLength={1000}
+                          value={restoreNotes}
+                          onChange={(e) => setRestoreNotes(e.target.value)}
+                          className="w-full rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-2 text-xs text-slate-900 dark:text-white focus:border-emerald-600 focus:outline-none"
+                        />
+                      </div>
+
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setRestoringPostSim(false)}
+                          className="rounded-xl border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-4 py-2 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-[#1E346E]"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={savingRestore}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 px-4 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-60"
+                        >
+                          {savingRestore ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <Save className="w-3.5 h-3.5" />
+                          )}
+                          <span>Save Restored Post-Sim + Survey</span>
+                        </button>
+                      </div>
+                    </form>
                   )}
 
                   {/* Edit Form */}

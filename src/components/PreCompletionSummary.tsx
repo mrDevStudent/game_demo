@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   CheckCircle2,
   CloudUpload,
@@ -16,7 +16,7 @@ interface PreCompletionSummaryProps {
   archiveState: 'saving' | 'saved' | 'offline_queued' | 'error';
   archiveError: string | null;
   onRetryArchive: () => void;
-  onDoneForLater: () => void;
+  onDoneForLater: () => void | Promise<void>;
 }
 
 function formatTime(ms: number): string {
@@ -34,6 +34,14 @@ export const PreCompletionSummary: React.FC<PreCompletionSummaryProps> = ({
   onDoneForLater,
 }) => {
   const [selectedArea, setSelectedArea] = useState<RoomId | 'all'>('classroom');
+  const [confirmUnsavedExit, setConfirmUnsavedExit] = useState(false);
+  const [exiting, setExiting] = useState(false);
+
+  useEffect(() => {
+    if (archiveState === 'saved' || archiveState === 'saving') {
+      setConfirmUnsavedExit(false);
+    }
+  }, [archiveState]);
   const areaFeedbackList = calculateAreaFeedbackResults('pre', preResult.preAnswers);
   const visibleFeedback =
     selectedArea === 'all'
@@ -231,15 +239,77 @@ export const PreCompletionSummary: React.FC<PreCompletionSummaryProps> = ({
           </div>
         </div>
 
-        <button
-          type="button"
-          disabled={archiveState === 'saving'}
-          onClick={onDoneForLater}
-          className="tactile-tile w-full min-h-[46px] flex items-center justify-center gap-2 rounded-2xl bg-[#111318] dark:bg-[#6D28D9] border-b-[3px] border-black dark:border-[#4C1D95] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#1E222D] dark:hover:bg-[#5B21B6] disabled:opacity-60 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#111318] focus-visible:ring-offset-2"
-        >
-          <RotateCcw className="w-4 h-4 shrink-0" />
-          <span>Done · Return to Start</span>
-        </button>
+        {(archiveState === 'offline_queued' || archiveState === 'error') && (
+          <div className="mb-3 rounded-2xl border border-amber-300 dark:border-amber-500/40 bg-amber-50/90 dark:bg-amber-950/45 px-4 py-3 text-xs text-amber-950 dark:text-amber-100 space-y-2">
+            <p className="font-semibold">
+              Pre-Simulation has not synced to the cloud yet — it is queued on this device and sent to the Admin Recovery Queue.
+            </p>
+            {confirmUnsavedExit && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setConfirmUnsavedExit(false);
+                    onRetryArchive();
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-semibold text-white transition-colors"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>Retry Save Now</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={exiting}
+                  onClick={() => {
+                    setExiting(true);
+                    void Promise.resolve(onDoneForLater()).finally(() => setExiting(false));
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400 dark:border-amber-500/50 bg-white dark:bg-[#162856] px-3 py-1.5 text-xs font-semibold text-amber-950 dark:text-amber-100 hover:bg-amber-100/70 disabled:opacity-60 transition-colors"
+                >
+                  <span>{exiting ? 'Preparing recovery queue…' : 'Confirm Return to Start'}</span>
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
+        <div className="flex flex-wrap gap-2">
+          {(archiveState === 'offline_queued' || archiveState === 'error') && (
+            <button
+              type="button"
+              onClick={() => {
+                setConfirmUnsavedExit(false);
+                onRetryArchive();
+              }}
+              className="tactile-tile flex-1 min-w-[160px] min-h-[46px] flex items-center justify-center gap-2 rounded-2xl bg-emerald-600 border-b-[3px] border-emerald-800 px-4 py-2.5 text-sm font-semibold text-white hover:bg-emerald-700 whitespace-nowrap"
+            >
+              <RefreshCw className="w-4 h-4 shrink-0" />
+              <span>Retry Save Now</span>
+            </button>
+          )}
+          <button
+            type="button"
+            disabled={archiveState === 'saving' || exiting}
+            onClick={() => {
+              if (archiveState === 'saved') {
+                setExiting(true);
+                void Promise.resolve(onDoneForLater()).finally(() => setExiting(false));
+              } else {
+                setConfirmUnsavedExit(true);
+              }
+            }}
+            className="tactile-tile flex-1 min-w-[160px] min-h-[46px] flex items-center justify-center gap-2 rounded-2xl bg-[#111318] dark:bg-[#6D28D9] border-b-[3px] border-black dark:border-[#4C1D95] px-5 py-2.5 text-sm font-semibold text-white hover:bg-[#1E222D] dark:hover:bg-[#5B21B6] disabled:opacity-60 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#111318] focus-visible:ring-offset-2"
+          >
+            <RotateCcw className="w-4 h-4 shrink-0" />
+            <span>
+              {archiveState === 'saving'
+                ? 'Saving Pre-Simulation…'
+                : exiting
+                  ? 'Saving to recovery queue…'
+                  : 'Done · Return to Start'}
+            </span>
+          </button>
+        </div>
       </div>
     </div>
   );

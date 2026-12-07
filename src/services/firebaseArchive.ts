@@ -47,6 +47,7 @@ import {
   TelemetryEvent,
 } from '../types';
 import { PendingSyncItem } from './offlineSafetyNet';
+import { calculatePreScorePercent } from '../data/questionnaires';
 
 const app = initializeApp(firebaseConfig);
 export const db = (() => {
@@ -123,7 +124,8 @@ export interface FirestoreErrorInfo {
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
-  path: string | null
+  path: string | null,
+  options?: { quiet?: boolean }
 ): never {
   if (error instanceof Error && error.message.startsWith('{')) {
     try {
@@ -152,7 +154,9 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  console.error('Firestore Error: ', JSON.stringify(errInfo));
+  if (!options?.quiet) {
+    console.error('Firestore Error: ', JSON.stringify(errInfo));
+  }
   throw new Error(JSON.stringify(errInfo));
 }
 
@@ -504,9 +508,11 @@ export async function listParticipantAccounts(): Promise<ParticipantAccount[]> {
   }
 }
 
-export async function savePreSimulationAccount(preResult: PreSimulationResult): Promise<void> {
-  const cleanParticipant =
-    preResult.participant.replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'PART01';
+export async function savePreSimulationAccount(
+  preResult: PreSimulationResult,
+  options?: { quiet?: boolean }
+): Promise<void> {
+  const cleanParticipant = normalizeParticipantCodeForRule(preResult.participant);
   const accountKey = preResult.accountKey;
   const submissionId = preResult.submissionId;
   const path = `${COLLECTION_NAME}/${submissionId}`;
@@ -580,6 +586,7 @@ export async function savePreSimulationAccount(preResult: PreSimulationResult): 
       if (existingSnap.exists()) {
         const d = existingSnap.data();
         if (d.submissionId === submissionId) {
+          void markCloudRecoveryResolved(submissionId, 'pre', 'resolved');
           return;
         }
         diagnostic = `Duplicate name "${demographicsPayload.name}" already registered under code ${String(d.participant ?? '?')} (${String(d.submissionId ?? '?')}).`;
@@ -590,9 +597,9 @@ export async function savePreSimulationAccount(preResult: PreSimulationResult): 
       // Ignore verification lookup error and fall back to original write error
     }
     if (diagnostic) {
-      handleFirestoreError(new Error(diagnostic), OperationType.WRITE, path);
+      handleFirestoreError(new Error(diagnostic), OperationType.WRITE, path, options);
     }
-    handleFirestoreError(error, OperationType.WRITE, path);
+    handleFirestoreError(error, OperationType.WRITE, path, options);
   }
 }
 
@@ -1017,10 +1024,13 @@ function inspectMergedSubmissionRuleIssues(
   if (merged.stageStatus !== 'completed') {
     return `Merged stageStatus invalid (${String(merged.stageStatus)}).`;
   }
+  const existingParticipantValid =
+    typeof existingData.participant === 'string' &&
+    /^[A-Z0-9]{6,12}$/.test(existingData.participant);
   if (
     typeof merged.participant !== 'string' ||
     !/^[A-Z0-9]{6,12}$/.test(merged.participant) ||
-    merged.participant !== existingData.participant
+    (existingParticipantValid && merged.participant !== existingData.participant)
   ) {
     return `Merged participant mismatch (${String(merged.participant)} vs ${String(existingData.participant)}).`;
   }
@@ -1096,7 +1106,11 @@ function inspectMergedSubmissionRuleIssues(
   ) {
     return `Merged editedBy (${String(merged.editedBy)}) does not match signed-in admin (${expectedEmail}).`;
   }
-  if (!(merged.createdAt instanceof Timestamp) || merged.createdAt !== existingData.createdAt) {
+  const existingCreatedAtValid = existingData.createdAt instanceof Timestamp;
+  if (
+    !(merged.createdAt instanceof Timestamp) ||
+    (existingCreatedAtValid && merged.createdAt !== existingData.createdAt)
+  ) {
     return `Merged createdAt missing or mutated.`;
   }
   return null;
@@ -1104,7 +1118,8 @@ function inspectMergedSubmissionRuleIssues(
 
 export async function savePostSimulationForAccount(
   result: QuestResult,
-  account: ParticipantAccount
+  account: ParticipantAccount,
+  options?: { quiet?: boolean }
 ): Promise<string> {
   const path = `${COLLECTION_NAME}/${account.submissionId}`;
   const avatar: AvatarGender = result.character === 'male' ? 'male' : 'female';
@@ -1128,35 +1143,40 @@ export async function savePostSimulationForAccount(
     handleFirestoreError(
       new Error(`Invalid accountKey "${String(account.accountKey)}" for ${account.participant}.`),
       OperationType.UPDATE,
-      `${ACCOUNTS_COLLECTION}/${account.accountKey}`
+      `${ACCOUNTS_COLLECTION}/${account.accountKey}`,
+      options
     );
   }
   if (!/^[a-zA-Z0-9_-]{1,128}$/.test(account.submissionId)) {
     handleFirestoreError(
       new Error(`Invalid submissionId "${String(account.submissionId)}".`),
       OperationType.UPDATE,
-      path
+      path,
+      options
     );
   }
   if (cleanAnswers.length !== 20) {
     handleFirestoreError(
       new Error(`Post-Simulation only recorded ${cleanAnswers.length}/20 items.`),
       OperationType.UPDATE,
-      path
+      path,
+      options
     );
   }
   if (cleanSurveyResponses.length !== 20) {
     handleFirestoreError(
       new Error(`Part IV Survey only recorded ${cleanSurveyResponses.length}/20 items.`),
       OperationType.UPDATE,
-      path
+      path,
+      options
     );
   }
   if (cleanRoomOrder.length === 0) {
     handleFirestoreError(
       new Error(`Room visit order is empty.`),
       OperationType.UPDATE,
-      path
+      path,
+      options
     );
   }
 
@@ -1229,9 +1249,9 @@ export async function savePostSimulationForAccount(
       // Ignore verification lookup error and fall back to original write error
     }
     if (diagnostic) {
-      handleFirestoreError(new Error(diagnostic), OperationType.UPDATE, diagnosticPath);
+      handleFirestoreError(new Error(diagnostic), OperationType.UPDATE, diagnosticPath, options);
     }
-    handleFirestoreError(error, OperationType.UPDATE, path);
+    handleFirestoreError(error, OperationType.UPDATE, path, options);
   }
 }
 
@@ -1243,40 +1263,190 @@ export interface AdminRecoveryResult {
   kind: 'pre' | 'post';
 }
 
+function buildAdminAccountRepairPayload(
+  existingAcc: Record<string, unknown>,
+  params: {
+    subId: string;
+    cleanParticipant: string;
+    demographicsPayload: ReturnType<typeof buildDemographicsPayload>;
+    avatar: AvatarGender;
+    preScorePercent: number;
+    preDurationMs: number;
+    postCompleted: boolean;
+  }
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    postCompleted: params.postCompleted,
+    archiveStatus: 'active' as ArchiveStatus,
+    character: params.avatar,
+    updatedAt: serverTimestamp(),
+  };
+
+  for (const key of Object.keys(existingAcc)) {
+    if (!ALLOWED_PARTICIPANT_ACCOUNT_KEYS.has(key)) {
+      payload[key] = deleteField();
+    }
+  }
+
+  if (
+    typeof existingAcc.participant !== 'string' ||
+    !/^[A-Z0-9]{6,12}$/.test(existingAcc.participant)
+  ) {
+    payload.participant = params.cleanParticipant;
+  }
+  if (
+    typeof existingAcc.submissionId !== 'string' ||
+    !/^[a-zA-Z0-9_-]{1,128}$/.test(existingAcc.submissionId)
+  ) {
+    payload.submissionId = params.subId;
+  }
+  if (inspectDemographicsIssue(existingAcc.demographics)) {
+    payload.demographics = params.demographicsPayload;
+  }
+  if (
+    typeof existingAcc.preScorePercent !== 'number' ||
+    !Number.isFinite(existingAcc.preScorePercent) ||
+    existingAcc.preScorePercent < 0 ||
+    existingAcc.preScorePercent > 100
+  ) {
+    payload.preScorePercent = Math.min(
+      100,
+      Math.max(0, Math.round(Number(params.preScorePercent) || 0))
+    );
+  }
+  if (existingAcc.preAnsweredCount !== 20) {
+    payload.preAnsweredCount = 20;
+  }
+  if (
+    typeof existingAcc.preDurationMs !== 'number' ||
+    !Number.isFinite(existingAcc.preDurationMs) ||
+    existingAcc.preDurationMs < 0 ||
+    existingAcc.preDurationMs > 7200000
+  ) {
+    payload.preDurationMs = Math.min(
+      7200000,
+      Math.max(0, Math.round(Number(params.preDurationMs) || 0))
+    );
+  }
+  if (!(existingAcc.createdAt instanceof Timestamp)) {
+    payload.createdAt = serverTimestamp();
+  }
+
+  return payload;
+}
+
+async function resolveAccountSlotForSubmission(
+  baseName: string,
+  subId: string,
+  preferredKey: string
+): Promise<{ accountKey: string; existingData: Record<string, unknown> | null }> {
+  const candidates: string[] = [];
+  if (/^acc_[a-f0-9]{32}$/.test(preferredKey)) {
+    candidates.push(preferredKey);
+  }
+  candidates.push(await computeParticipantAccountKey(`${baseName}__${subId}`));
+  for (let i = 2; i <= 8; i += 1) {
+    candidates.push(await computeParticipantAccountKey(`${baseName}__${subId}__${i}`));
+  }
+
+  const tried = new Set<string>();
+  for (const key of candidates) {
+    if (tried.has(key)) continue;
+    tried.add(key);
+    const snap = await getDocFromServer(doc(db, ACCOUNTS_COLLECTION, key));
+    if (!snap.exists()) {
+      return { accountKey: key, existingData: null };
+    }
+    const data = snap.data();
+    if (data.submissionId === subId) {
+      return { accountKey: key, existingData: data };
+    }
+  }
+  const fallbackKey = await computeParticipantAccountKey(`${baseName}__${subId}__${Date.now()}`);
+  return { accountKey: fallbackKey, existingData: null };
+}
+
 export async function adminRecoverQueuedItem(
   item: PendingSyncItem,
-  adminEmail: string
+  adminEmail: string,
+  options?: { overrideAdminNotes?: string }
 ): Promise<AdminRecoveryResult> {
   const cleanEmail = (auth.currentUser?.email || adminEmail).trim().slice(0, 160);
   const executeRecovery = async (): Promise<AdminRecoveryResult> => {
-  if (item.kind === 'pre') {
-    const pre = item.payload;
-    const subId = pre.submissionId;
-    const path = `${COLLECTION_NAME}/${subId}`;
-    try {
-      const existingSubSnap = await getDocFromServer(doc(db, COLLECTION_NAME, subId));
-      if (existingSubSnap.exists()) {
-        return {
-          outcome: 'already_saved',
-          submissionId: subId,
-          participant: pre.participant,
-          name: pre.demographics.name,
-          kind: 'pre',
-        };
-      }
+    if (item.kind === 'pre') {
+      const pre = item.payload;
+      const subId = (pre.submissionId || item.id).trim();
+      let activePath = `${COLLECTION_NAME}/${subId}`;
+      try {
+        const cleanParticipant = normalizeParticipantCodeForRule(pre.participant);
+        const demographicsPayload = buildDemographicsPayload(pre.demographics);
+        const avatar: AvatarGender = pre.character === 'male' ? 'male' : 'female';
+        const cleanPreDuration = Math.min(
+          7200000,
+          Math.max(0, Math.round(pre.preDurationMs || 0))
+        );
+        const cleanPreScore = Math.min(100, Math.max(0, Math.round(pre.preScorePercent || 0)));
+        const preferredAccKey = /^acc_[a-f0-9]{32}$/.test(pre.accountKey)
+          ? pre.accountKey
+          : await computeParticipantAccountKey(demographicsPayload.name || subId);
 
-      const cleanParticipant =
-        pre.participant.replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'PART01';
-      const demographicsPayload = buildDemographicsPayload(pre.demographics);
-      const avatar: AvatarGender = pre.character === 'male' ? 'male' : 'female';
-      const cleanPreDuration = Math.min(7200000, Math.max(0, Math.round(pre.preDurationMs || 0)));
-      const cleanPreScore = Math.min(100, Math.max(0, Math.round(pre.preScorePercent)));
+        const [existingSubSnap, accSnap] = await Promise.all([
+          getDocFromServer(doc(db, COLLECTION_NAME, subId)),
+          getDocFromServer(doc(db, ACCOUNTS_COLLECTION, preferredAccKey)),
+        ]);
 
-      const accSnap = await getDocFromServer(doc(db, ACCOUNTS_COLLECTION, pre.accountKey));
-      const cleanPreAnswers = sanitizePreAnswersForRecovery(pre.preAnswers);
-      if (accSnap.exists() && accSnap.data().submissionId === subId) {
-        await setDoc(doc(db, COLLECTION_NAME, subId), {
-          accountKey: pre.accountKey,
+        if (existingSubSnap.exists()) {
+          const subAccKey =
+            typeof existingSubSnap.data().accountKey === 'string' &&
+            /^acc_[a-f0-9]{32}$/.test(existingSubSnap.data().accountKey)
+              ? existingSubSnap.data().accountKey
+              : preferredAccKey;
+          const targetAccSnap =
+            subAccKey === preferredAccKey
+              ? accSnap
+              : await getDocFromServer(doc(db, ACCOUNTS_COLLECTION, subAccKey));
+          if (targetAccSnap.exists() && targetAccSnap.data().submissionId === subId) {
+            const accData = targetAccSnap.data();
+            const needsRepair =
+              accData.archiveStatus === 'archived' ||
+              inspectParticipantAccountDoc(
+                { ...accData, postCompleted: false },
+                subAccKey,
+                subId
+              ) !== null;
+            if (needsRepair) {
+              activePath = `${ACCOUNTS_COLLECTION}/${subAccKey}`;
+              const repairPayload = buildAdminAccountRepairPayload(accData, {
+                subId,
+                cleanParticipant,
+                demographicsPayload,
+                avatar,
+                preScorePercent: cleanPreScore,
+                preDurationMs: cleanPreDuration,
+                postCompleted: accData.postCompleted === true,
+              });
+              await updateDoc(doc(db, ACCOUNTS_COLLECTION, subAccKey), repairPayload);
+            }
+          }
+          return {
+            outcome: 'already_saved',
+            submissionId: subId,
+            participant: cleanParticipant,
+            name: demographicsPayload.name,
+            kind: 'pre',
+          };
+        }
+
+        const cleanPreAnswers = sanitizePreAnswersForRecovery(pre.preAnswers);
+        const slot = await resolveAccountSlotForSubmission(
+          demographicsPayload.name,
+          subId,
+          preferredAccKey
+        );
+        const isSplitAccount = slot.accountKey !== preferredAccKey;
+
+        const subCreatePayload = {
+          accountKey: slot.accountKey,
           stageStatus: 'pre_completed' as SubmissionStageStatus,
           participant: cleanParticipant,
           demographics: demographicsPayload,
@@ -1291,11 +1461,84 @@ export async function adminRecoverQueuedItem(
           events: [],
           samples: [],
           archiveStatus: 'active' as ArchiveStatus,
-          adminNotes: 'Recovered by Admin from sync recovery queue.',
+          adminNotes: isSplitAccount
+            ? 'Recovered by Admin from sync recovery queue (separate record from earlier name match).'
+            : 'Recovered by Admin from sync recovery queue.',
           editedBy: cleanEmail,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
-        });
+        };
+
+        const batch = writeBatch(db);
+        if (slot.existingData) {
+          const accRepairPayload = buildAdminAccountRepairPayload(slot.existingData, {
+            subId,
+            cleanParticipant,
+            demographicsPayload,
+            avatar,
+            preScorePercent: cleanPreScore,
+            preDurationMs: cleanPreDuration,
+            postCompleted: slot.existingData.postCompleted === true,
+          });
+          batch.update(doc(db, ACCOUNTS_COLLECTION, slot.accountKey), accRepairPayload);
+        } else {
+          batch.set(doc(db, ACCOUNTS_COLLECTION, slot.accountKey), {
+            accountKey: slot.accountKey,
+            participant: cleanParticipant,
+            submissionId: subId,
+            demographics: demographicsPayload,
+            character: avatar,
+            preScorePercent: cleanPreScore,
+            preAnsweredCount: 20,
+            preDurationMs: cleanPreDuration,
+            postCompleted: false,
+            archiveStatus: 'active' as ArchiveStatus,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        }
+        batch.set(doc(db, COLLECTION_NAME, subId), subCreatePayload);
+
+        try {
+          await batch.commit();
+        } catch (batchErr) {
+          // Isolate whether submission doc or account doc failed
+          activePath = `${COLLECTION_NAME}/${subId}`;
+          await setDoc(doc(db, COLLECTION_NAME, subId), subCreatePayload);
+
+          activePath = `${ACCOUNTS_COLLECTION}/${slot.accountKey}`;
+          if (slot.existingData) {
+            const accRepairPayload = buildAdminAccountRepairPayload(slot.existingData, {
+              subId,
+              cleanParticipant,
+              demographicsPayload,
+              avatar,
+              preScorePercent: cleanPreScore,
+              preDurationMs: cleanPreDuration,
+              postCompleted: slot.existingData.postCompleted === true,
+            });
+            await updateDoc(doc(db, ACCOUNTS_COLLECTION, slot.accountKey), accRepairPayload);
+          } else {
+            await setDoc(doc(db, ACCOUNTS_COLLECTION, slot.accountKey), {
+              accountKey: slot.accountKey,
+              participant: cleanParticipant,
+              submissionId: subId,
+              demographics: demographicsPayload,
+              character: avatar,
+              preScorePercent: cleanPreScore,
+              preAnsweredCount: 20,
+              preDurationMs: cleanPreDuration,
+              postCompleted: false,
+              archiveStatus: 'active' as ArchiveStatus,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+          if (batchErr instanceof Error && !existingSubSnap.exists()) {
+            // Both single-doc writes succeeded
+          }
+        }
+
         return {
           outcome: 'synced',
           submissionId: subId,
@@ -1303,364 +1546,426 @@ export async function adminRecoverQueuedItem(
           name: demographicsPayload.name,
           kind: 'pre',
         };
+      } catch (error) {
+        handleFirestoreError(error, OperationType.WRITE, activePath);
       }
-
-      const targetAccountKey = accSnap.exists()
-        ? await computeParticipantAccountKey(`${pre.demographics.name}__${subId}`)
-        : pre.accountKey;
-
-      const batch = writeBatch(db);
-      batch.set(doc(db, ACCOUNTS_COLLECTION, targetAccountKey), {
-        accountKey: targetAccountKey,
-        participant: cleanParticipant,
-        submissionId: subId,
-        demographics: demographicsPayload,
-        character: avatar,
-        preScorePercent: cleanPreScore,
-        preAnsweredCount: 20,
-        preDurationMs: cleanPreDuration,
-        postCompleted: false,
-        archiveStatus: 'active' as ArchiveStatus,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      batch.set(doc(db, COLLECTION_NAME, subId), {
-        accountKey: targetAccountKey,
-        stageStatus: 'pre_completed' as SubmissionStageStatus,
-        participant: cleanParticipant,
-        demographics: demographicsPayload,
-        character: avatar,
-        durationMs: 0,
-        preDurationMs: cleanPreDuration,
-        totalAnswered: 0,
-        roomOrder: [],
-        preAnswers: cleanPreAnswers,
-        answers: [],
-        moveTimeMs: 0,
-        events: [],
-        samples: [],
-        archiveStatus: 'active' as ArchiveStatus,
-        adminNotes: accSnap.exists()
-          ? 'Recovered by Admin from sync recovery queue (separate record from earlier name match).'
-          : 'Recovered by Admin from sync recovery queue.',
-        editedBy: cleanEmail,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-      await batch.commit();
-      return {
-        outcome: 'synced',
-        submissionId: subId,
-        participant: cleanParticipant,
-        name: demographicsPayload.name,
-        kind: 'pre',
-      };
-    } catch (error) {
-      handleFirestoreError(error, OperationType.WRITE, path);
     }
-  }
 
-  // Post-Sim + Survey Admin recovery
-  const { result, account } = item;
-  const subId = account.submissionId;
-  let activePath = `${COLLECTION_NAME}/${subId}`;
-  try {
-    const [subSnap, accSnap] = await Promise.all([
-      getDocFromServer(doc(db, COLLECTION_NAME, subId)),
-      getDocFromServer(doc(db, ACCOUNTS_COLLECTION, account.accountKey)),
-    ]);
-
-    const avatar: AvatarGender = result.character === 'male' ? 'male' : 'female';
-    const safeDuration = Number.isFinite(Number(result.durationMs))
-      ? Math.min(7200000, Math.max(0, Math.round(Number(result.durationMs))))
-      : 0;
-    const safeMoveTime = Number.isFinite(Number(result.moveTimeMs))
-      ? Math.min(7200000, Math.max(0, Math.round(Number(result.moveTimeMs))))
-      : 0;
-    const rawSurveyDuration = Number(result.surveyDurationMs ?? 0);
-    const cleanSurveyDuration = Number.isFinite(rawSurveyDuration)
-      ? Math.min(7200000, Math.max(0, Math.round(rawSurveyDuration)))
-      : 0;
-    const cleanAnswers = sanitizePostAnswers(result.answers);
-    const cleanRoomOrder = sanitizeRoomOrder(result.roomOrder, cleanAnswers);
-    const cleanSurveyResponses = sanitizeSurveyResponses(result.surveyResponses);
-    const cleanEvents = sanitizeEvents(result.events);
-    const cleanSamples = downsampleSpatialSamples(result.samples);
+    // Post-Sim + Survey Admin recovery
+    const { result, account } = item;
+    const subId = (account.submissionId || result.submissionId || item.id).trim();
     const demographicsPayload = buildDemographicsPayload(account.demographics);
+    const preferredAccKey = /^acc_[a-f0-9]{32}$/.test(account.accountKey)
+      ? account.accountKey
+      : await computeParticipantAccountKey(demographicsPayload.name || subId);
+    const cleanParticipant = normalizeParticipantCodeForRule(
+      result.participant || account.participant
+    );
+    let activePath = `${COLLECTION_NAME}/${subId}`;
+    try {
+      const [subSnap, accSnap] = await Promise.all([
+        getDocFromServer(doc(db, COLLECTION_NAME, subId)),
+        getDocFromServer(doc(db, ACCOUNTS_COLLECTION, preferredAccKey)),
+      ]);
 
-    if (
-      subSnap.exists() &&
-      subSnap.data().stageStatus === 'completed' &&
-      Array.isArray(subSnap.data().answers) &&
-      subSnap.data().answers.length >= 20
-    ) {
+      const avatar: AvatarGender = result.character === 'male' ? 'male' : 'female';
+      const safeDuration = Number.isFinite(Number(result.durationMs))
+        ? Math.min(7200000, Math.max(0, Math.round(Number(result.durationMs))))
+        : 0;
+      const safeMoveTime = Number.isFinite(Number(result.moveTimeMs))
+        ? Math.min(7200000, Math.max(0, Math.round(Number(result.moveTimeMs))))
+        : 0;
+      const rawSurveyDuration = Number(result.surveyDurationMs ?? 0);
+      const cleanSurveyDuration = Number.isFinite(rawSurveyDuration)
+        ? Math.min(7200000, Math.max(0, Math.round(rawSurveyDuration)))
+        : 0;
+      const cleanAnswers = sanitizePostAnswers(result.answers);
+      const cleanRoomOrder = sanitizeRoomOrder(result.roomOrder, cleanAnswers);
+      const cleanSurveyResponses = sanitizeSurveyResponses(result.surveyResponses);
+      const cleanEvents = sanitizeEvents(result.events);
+      const cleanSamples = downsampleSpatialSamples(result.samples);
+
+      const subAccKeyRaw = subSnap.exists() ? subSnap.data().accountKey : null;
+      const resolvedSubAccKey =
+        typeof subAccKeyRaw === 'string' && /^acc_[a-f0-9]{32}$/.test(subAccKeyRaw)
+          ? subAccKeyRaw
+          : preferredAccKey;
+      const targetAccSnap =
+        resolvedSubAccKey === preferredAccKey
+          ? accSnap
+          : await getDocFromServer(doc(db, ACCOUNTS_COLLECTION, resolvedSubAccKey));
+
       if (
-        accSnap.exists() &&
-        (accSnap.data().postCompleted !== true || accSnap.data().archiveStatus === 'archived') &&
-        accSnap.data().submissionId === subId
+        subSnap.exists() &&
+        subSnap.data().stageStatus === 'completed' &&
+        Array.isArray(subSnap.data().answers) &&
+        subSnap.data().answers.length >= 20
       ) {
-        const repairBatch = writeBatch(db);
-        repairBatch.update(doc(db, ACCOUNTS_COLLECTION, account.accountKey), {
-          postCompleted: true,
-          archiveStatus: 'active' as ArchiveStatus,
+        if (
+          targetAccSnap.exists() &&
+          (targetAccSnap.data().postCompleted !== true ||
+            targetAccSnap.data().archiveStatus === 'archived') &&
+          targetAccSnap.data().submissionId === subId
+        ) {
+          activePath = `${ACCOUNTS_COLLECTION}/${resolvedSubAccKey}`;
+          const repairBatch = writeBatch(db);
+          repairBatch.update(
+            doc(db, ACCOUNTS_COLLECTION, resolvedSubAccKey),
+            buildAdminAccountRepairPayload(targetAccSnap.data(), {
+              subId,
+              cleanParticipant,
+              demographicsPayload,
+              avatar,
+              preScorePercent: account.preScorePercent,
+              preDurationMs: account.preDurationMs,
+              postCompleted: true,
+            })
+          );
+          await repairBatch.commit();
+        }
+        return {
+          outcome: 'already_saved',
+          submissionId: subId,
+          participant: cleanParticipant,
+          name: demographicsPayload.name,
+          kind: 'post',
+        };
+      }
+
+      if (subSnap.exists()) {
+        const existingData = subSnap.data();
+        const overrideNote = (options?.overrideAdminNotes ?? '').trim();
+        const existingNotes =
+          typeof existingData.adminNotes === 'string' ? existingData.adminNotes.trim() : '';
+        const nextNotes =
+          overrideNote || existingNotes || 'Completed Post-Sim + Survey synced via Admin recovery.';
+
+        const subUpdatePayload: Record<string, unknown> = {
+          stageStatus: 'completed' as SubmissionStageStatus,
           character: avatar,
+          durationMs: safeDuration,
+          surveyDurationMs: cleanSurveyDuration,
+          totalAnswered: cleanAnswers.length,
+          roomOrder: cleanRoomOrder,
+          answers: cleanAnswers,
+          surveyResponses: cleanSurveyResponses,
+          moveTimeMs: safeMoveTime,
+          events: cleanEvents,
+          samples: cleanSamples,
+          archiveStatus: 'active' as ArchiveStatus,
+          adminNotes: nextNotes.slice(0, 1000),
+          editedBy: cleanEmail,
           updatedAt: serverTimestamp(),
-        });
-        await repairBatch.commit();
-      }
-      return {
-        outcome: 'already_saved',
-        submissionId: subId,
-        participant: account.participant,
-        name: demographicsPayload.name,
-        kind: 'post',
-      };
-    }
+        };
 
-    if (subSnap.exists()) {
-      const existingData = subSnap.data();
-      const existingNotes =
-        typeof existingData.adminNotes === 'string' ? existingData.adminNotes.trim() : '';
-      const nextNotes = existingNotes || 'Completed Post-Sim + Survey synced via Admin recovery.';
-
-      const subUpdatePayload: Record<string, unknown> = {
-        stageStatus: 'completed' as SubmissionStageStatus,
-        character: avatar,
-        durationMs: safeDuration,
-        surveyDurationMs: cleanSurveyDuration,
-        totalAnswered: cleanAnswers.length,
-        roomOrder: cleanRoomOrder,
-        answers: cleanAnswers,
-        surveyResponses: cleanSurveyResponses,
-        moveTimeMs: safeMoveTime,
-        events: cleanEvents,
-        samples: cleanSamples,
-        archiveStatus: 'active' as ArchiveStatus,
-        adminNotes: nextNotes.slice(0, 1000),
-        editedBy: cleanEmail,
-        updatedAt: serverTimestamp(),
-      };
-
-      // Strip any disallowed legacy fields or invalid distance via deleteField()
-      const removedKeys = new Set<string>();
-      for (const existingKey of Object.keys(existingData)) {
-        if (!ALLOWED_SUBMISSION_KEYS.has(existingKey)) {
-          subUpdatePayload[existingKey] = deleteField();
-          removedKeys.add(existingKey);
+        // Strip any disallowed legacy fields or invalid distance via deleteField()
+        const removedKeys = new Set<string>();
+        for (const existingKey of Object.keys(existingData)) {
+          if (!ALLOWED_SUBMISSION_KEYS.has(existingKey)) {
+            subUpdatePayload[existingKey] = deleteField();
+            removedKeys.add(existingKey);
+          }
         }
-      }
-      if (
-        existingData.distance !== undefined &&
-        (typeof existingData.distance !== 'number' ||
-          !Number.isFinite(existingData.distance) ||
-          existingData.distance < 0 ||
-          existingData.distance > 50000)
-      ) {
-        subUpdatePayload.distance = deleteField();
-        removedKeys.add('distance');
-      }
+        if (
+          existingData.distance !== undefined &&
+          (typeof existingData.distance !== 'number' ||
+            !Number.isFinite(existingData.distance) ||
+            existingData.distance < 0 ||
+            existingData.distance > 50000)
+        ) {
+          subUpdatePayload.distance = deleteField();
+          removedKeys.add('distance');
+        }
 
-      if (
-        typeof existingData.accountKey !== 'string' ||
-        !/^acc_[a-f0-9]{32}$/.test(existingData.accountKey)
-      ) {
-        subUpdatePayload.accountKey = account.accountKey;
-      }
-      if (
-        typeof existingData.preDurationMs !== 'number' ||
-        !Number.isFinite(existingData.preDurationMs) ||
-        existingData.preDurationMs < 0 ||
-        existingData.preDurationMs > 7200000
-      ) {
-        subUpdatePayload.preDurationMs = Math.min(
-          7200000,
-          Math.max(0, Math.round(account.preDurationMs || 0))
+        if (
+          typeof existingData.participant !== 'string' ||
+          !/^[A-Z0-9]{6,12}$/.test(existingData.participant)
+        ) {
+          subUpdatePayload.participant = cleanParticipant;
+        }
+        if (!(existingData.createdAt instanceof Timestamp)) {
+          subUpdatePayload.createdAt = serverTimestamp();
+        }
+        if (
+          typeof existingData.accountKey !== 'string' ||
+          !/^acc_[a-f0-9]{32}$/.test(existingData.accountKey)
+        ) {
+          subUpdatePayload.accountKey = resolvedSubAccKey;
+        }
+        if (
+          typeof existingData.preDurationMs !== 'number' ||
+          !Number.isFinite(existingData.preDurationMs) ||
+          existingData.preDurationMs < 0 ||
+          existingData.preDurationMs > 7200000
+        ) {
+          subUpdatePayload.preDurationMs = Math.min(
+            7200000,
+            Math.max(0, Math.round(account.preDurationMs || 0))
+          );
+        }
+        if (inspectDemographicsIssue(existingData.demographics)) {
+          subUpdatePayload.demographics = demographicsPayload;
+        }
+        if (
+          existingData.preAnswers !== undefined &&
+          (!Array.isArray(existingData.preAnswers) ||
+            existingData.preAnswers.length > 20 ||
+            (existingData.preAnswers.length > 0 && !isPlainObject(existingData.preAnswers[0])))
+        ) {
+          subUpdatePayload.preAnswers = sanitizePreAnswersForRecovery(
+            result.preAnswers.length > 0
+              ? result.preAnswers
+              : Array.isArray(existingData.preAnswers)
+                ? (existingData.preAnswers as PreSimulationAnswer[])
+                : []
+          );
+        }
+
+        const shouldUpdateAccount =
+          targetAccSnap.exists() && targetAccSnap.data().submissionId === subId;
+        const accUpdatePayload = shouldUpdateAccount
+          ? buildAdminAccountRepairPayload(targetAccSnap.data(), {
+              subId,
+              cleanParticipant,
+              demographicsPayload,
+              avatar,
+              preScorePercent: account.preScorePercent,
+              preDurationMs: account.preDurationMs,
+              postCompleted: true,
+            })
+          : null;
+
+        const batch = writeBatch(db);
+        batch.update(doc(db, COLLECTION_NAME, subId), subUpdatePayload);
+        if (shouldUpdateAccount && accUpdatePayload) {
+          batch.update(doc(db, ACCOUNTS_COLLECTION, resolvedSubAccKey), accUpdatePayload);
+        }
+
+        const simulatedMerged: Record<string, unknown> = { ...existingData };
+        for (const [k, v] of Object.entries(subUpdatePayload)) {
+          if (removedKeys.has(k)) {
+            delete simulatedMerged[k];
+          } else {
+            simulatedMerged[k] = v;
+          }
+        }
+        simulatedMerged.updatedAt = Timestamp.now();
+        if (!(existingData.createdAt instanceof Timestamp)) {
+          simulatedMerged.createdAt = Timestamp.now();
+        }
+
+        try {
+          await batch.commit();
+          return {
+            outcome: 'synced',
+            submissionId: subId,
+            participant: cleanParticipant,
+            name: demographicsPayload.name,
+            kind: 'post',
+          };
+        } catch (batchErr) {
+          // Isolate which document failed and surface exact diagnostic
+          try {
+            const singleSubBatch = writeBatch(db);
+            singleSubBatch.update(doc(db, COLLECTION_NAME, subId), subUpdatePayload);
+            await singleSubBatch.commit();
+          } catch (subErr) {
+            if (!auth.currentUser || !auth.currentUser.emailVerified || !cleanEmail) {
+              handleFirestoreError(
+                new Error('Admin Google account is not signed in or email is unverified.'),
+                OperationType.UPDATE,
+                activePath
+              );
+            }
+            const mergedIssue = inspectMergedSubmissionRuleIssues(
+              simulatedMerged,
+              existingData,
+              cleanEmail
+            );
+            if (mergedIssue) {
+              handleFirestoreError(new Error(mergedIssue), OperationType.UPDATE, activePath);
+            }
+            const issue = inspectExistingSubmissionIssues(existingData, account, false);
+            if (issue) {
+              handleFirestoreError(new Error(issue), OperationType.UPDATE, activePath);
+            }
+            handleFirestoreError(subErr, OperationType.UPDATE, activePath);
+          }
+
+          if (shouldUpdateAccount && accUpdatePayload) {
+            activePath = `${ACCOUNTS_COLLECTION}/${resolvedSubAccKey}`;
+            try {
+              const singleAccBatch = writeBatch(db);
+              singleAccBatch.update(doc(db, ACCOUNTS_COLLECTION, resolvedSubAccKey), accUpdatePayload);
+              await singleAccBatch.commit();
+              return {
+                outcome: 'synced',
+                submissionId: subId,
+                participant: cleanParticipant,
+                name: demographicsPayload.name,
+                kind: 'post',
+              };
+            } catch (accErr) {
+              const accIssue = inspectParticipantAccountDoc(
+                { ...targetAccSnap.data(), postCompleted: false },
+                resolvedSubAccKey,
+                subId
+              );
+              if (accIssue) {
+                handleFirestoreError(new Error(accIssue), OperationType.UPDATE, activePath);
+              }
+              handleFirestoreError(accErr, OperationType.UPDATE, activePath);
+            }
+          }
+          throw batchErr;
+        }
+      } else {
+        const slot = await resolveAccountSlotForSubmission(
+          demographicsPayload.name,
+          subId,
+          preferredAccKey
         );
-      }
-      if (inspectDemographicsIssue(existingData.demographics)) {
-        subUpdatePayload.demographics = demographicsPayload;
-      }
-      if (
-        existingData.preAnswers !== undefined &&
-        (!Array.isArray(existingData.preAnswers) ||
-          existingData.preAnswers.length > 20 ||
-          (existingData.preAnswers.length > 0 && !isPlainObject(existingData.preAnswers[0])))
-      ) {
-        subUpdatePayload.preAnswers = sanitizePreAnswersForRecovery(
-          result.preAnswers.length > 0
-            ? result.preAnswers
-            : Array.isArray(existingData.preAnswers)
-              ? (existingData.preAnswers as PreSimulationAnswer[])
-              : []
-        );
-      }
 
-      const shouldUpdateAccount =
-        accSnap.exists() && accSnap.data().submissionId === subId;
-      const accUpdatePayload: Record<string, unknown> = {
-        postCompleted: true,
-        archiveStatus: 'active' as ArchiveStatus,
-        character: avatar,
-        updatedAt: serverTimestamp(),
-      };
-      if (shouldUpdateAccount && inspectDemographicsIssue(accSnap.data().demographics)) {
-        accUpdatePayload.demographics = demographicsPayload;
-      }
+        const subCreatePayload = {
+          accountKey: slot.accountKey,
+          stageStatus: 'completed' as SubmissionStageStatus,
+          participant: cleanParticipant,
+          demographics: demographicsPayload,
+          character: avatar,
+          durationMs: safeDuration,
+          preDurationMs: Math.min(7200000, Math.max(0, Math.round(account.preDurationMs || 0))),
+          surveyDurationMs: cleanSurveyDuration,
+          totalAnswered: cleanAnswers.length,
+          roomOrder: cleanRoomOrder,
+          preAnswers: sanitizePreAnswersForRecovery(result.preAnswers),
+          answers: cleanAnswers,
+          surveyResponses: cleanSurveyResponses,
+          moveTimeMs: safeMoveTime,
+          events: cleanEvents,
+          samples: cleanSamples,
+          archiveStatus: 'active' as ArchiveStatus,
+          adminNotes: 'Recovered complete record by Admin from sync recovery queue.',
+          editedBy: cleanEmail,
+          createdAt: serverTimestamp(),
+          updatedAt: serverTimestamp(),
+        };
 
-      const batch = writeBatch(db);
-      batch.update(doc(db, COLLECTION_NAME, subId), subUpdatePayload);
-      if (shouldUpdateAccount) {
-        batch.update(doc(db, ACCOUNTS_COLLECTION, account.accountKey), accUpdatePayload);
-      }
-
-      const simulatedMerged: Record<string, unknown> = { ...existingData };
-      for (const [k, v] of Object.entries(subUpdatePayload)) {
-        if (removedKeys.has(k)) {
-          delete simulatedMerged[k];
+        const batch = writeBatch(db);
+        if (slot.existingData) {
+          batch.update(
+            doc(db, ACCOUNTS_COLLECTION, slot.accountKey),
+            buildAdminAccountRepairPayload(slot.existingData, {
+              subId,
+              cleanParticipant,
+              demographicsPayload,
+              avatar,
+              preScorePercent: account.preScorePercent,
+              preDurationMs: account.preDurationMs,
+              postCompleted: true,
+            })
+          );
         } else {
-          simulatedMerged[k] = v;
+          batch.set(doc(db, ACCOUNTS_COLLECTION, slot.accountKey), {
+            accountKey: slot.accountKey,
+            participant: cleanParticipant,
+            submissionId: subId,
+            demographics: demographicsPayload,
+            character: avatar,
+            preScorePercent: Math.min(100, Math.max(0, Math.round(account.preScorePercent || 0))),
+            preAnsweredCount: 20,
+            preDurationMs: Math.min(7200000, Math.max(0, Math.round(account.preDurationMs || 0))),
+            postCompleted: true,
+            archiveStatus: 'active' as ArchiveStatus,
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
         }
-      }
-      simulatedMerged.updatedAt = Timestamp.now();
+        batch.set(doc(db, COLLECTION_NAME, subId), subCreatePayload);
 
-      try {
         await batch.commit();
         return {
           outcome: 'synced',
           submissionId: subId,
-          participant: account.participant,
+          participant: cleanParticipant,
           name: demographicsPayload.name,
           kind: 'post',
         };
-      } catch (batchErr) {
-        // Isolate which document failed and surface exact diagnostic
-        try {
-          const singleSubBatch = writeBatch(db);
-          singleSubBatch.update(doc(db, COLLECTION_NAME, subId), subUpdatePayload);
-          await singleSubBatch.commit();
-        } catch (subErr) {
-          if (!auth.currentUser || !auth.currentUser.emailVerified || !cleanEmail) {
-            handleFirestoreError(
-              new Error('Admin Google account is not signed in or email is unverified.'),
-              OperationType.UPDATE,
-              activePath
-            );
-          }
-          const issue = inspectExistingSubmissionIssues(existingData, account, false);
-          if (issue) {
-            handleFirestoreError(new Error(issue), OperationType.UPDATE, activePath);
-          }
-          const mergedIssue = inspectMergedSubmissionRuleIssues(
-            simulatedMerged,
-            existingData,
-            cleanEmail
-          );
-          if (mergedIssue) {
-            handleFirestoreError(new Error(mergedIssue), OperationType.UPDATE, activePath);
-          }
-          handleFirestoreError(subErr, OperationType.UPDATE, activePath);
-        }
-
-        if (shouldUpdateAccount) {
-          activePath = `${ACCOUNTS_COLLECTION}/${account.accountKey}`;
-          try {
-            const singleAccBatch = writeBatch(db);
-            singleAccBatch.update(doc(db, ACCOUNTS_COLLECTION, account.accountKey), accUpdatePayload);
-            await singleAccBatch.commit();
-            return {
-              outcome: 'synced',
-              submissionId: subId,
-              participant: account.participant,
-              name: demographicsPayload.name,
-              kind: 'post',
-            };
-          } catch (accErr) {
-            const accIssue = inspectParticipantAccountDoc(
-              { ...accSnap.data(), postCompleted: false },
-              account.accountKey,
-              subId
-            );
-            if (accIssue) {
-              handleFirestoreError(new Error(accIssue), OperationType.UPDATE, activePath);
-            }
-            handleFirestoreError(accErr, OperationType.UPDATE, activePath);
-          }
-        }
-        throw batchErr;
       }
-    } else {
-      const targetAccountKey =
-        accSnap.exists() && accSnap.data().submissionId !== subId
-          ? await computeParticipantAccountKey(`${account.demographics.name}__${subId}`)
-          : account.accountKey;
-      const cleanParticipant =
-        account.participant.replace(/[^A-Z0-9]/g, '').slice(0, 12) || 'PART01';
-
-      const batch = writeBatch(db);
-      if (accSnap.exists() && accSnap.data().submissionId === subId) {
-        batch.update(doc(db, ACCOUNTS_COLLECTION, targetAccountKey), {
-          postCompleted: true,
-          archiveStatus: 'active' as ArchiveStatus,
-          character: avatar,
-          updatedAt: serverTimestamp(),
-        });
-      } else {
-        batch.set(doc(db, ACCOUNTS_COLLECTION, targetAccountKey), {
-          accountKey: targetAccountKey,
-          participant: cleanParticipant,
-          submissionId: subId,
-          demographics: demographicsPayload,
-          character: avatar,
-          preScorePercent: Math.min(100, Math.max(0, Math.round(account.preScorePercent || 0))),
-          preAnsweredCount: 20,
-          preDurationMs: Math.min(7200000, Math.max(0, Math.round(account.preDurationMs || 0))),
-          postCompleted: true,
-          archiveStatus: 'active' as ArchiveStatus,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-      }
-
-      batch.set(doc(db, COLLECTION_NAME, subId), {
-        accountKey: targetAccountKey,
-        stageStatus: 'completed' as SubmissionStageStatus,
-        participant: cleanParticipant,
-        demographics: demographicsPayload,
-        character: avatar,
-        durationMs: safeDuration,
-        preDurationMs: Math.min(7200000, Math.max(0, Math.round(account.preDurationMs || 0))),
-        surveyDurationMs: cleanSurveyDuration,
-        totalAnswered: cleanAnswers.length,
-        roomOrder: cleanRoomOrder,
-        preAnswers: sanitizePreAnswersForRecovery(result.preAnswers),
-        answers: cleanAnswers,
-        surveyResponses: cleanSurveyResponses,
-        moveTimeMs: safeMoveTime,
-        events: cleanEvents,
-        samples: cleanSamples,
-        archiveStatus: 'active' as ArchiveStatus,
-        adminNotes: 'Recovered complete record by Admin from sync recovery queue.',
-        editedBy: cleanEmail,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-
-      await batch.commit();
-      return {
-        outcome: 'synced',
-        submissionId: subId,
-        participant: cleanParticipant,
-        name: demographicsPayload.name,
-        kind: 'post',
-      };
+    } catch (error) {
+      handleFirestoreError(error, OperationType.WRITE, activePath);
     }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, activePath);
-  }
   };
   const recovered = await executeRecovery();
   await markCloudRecoveryResolved(recovered.submissionId, recovered.kind, 'resolved', cleanEmail);
   return recovered;
+}
+
+export async function adminRestorePostSimulationForRecord(
+  record: QuestArchiveRecord,
+  params: {
+    answers: QuestionnaireAnswer[];
+    surveyResponses: Part4SurveyAnswer[];
+    adminNotes: string;
+  },
+  adminEmail: string
+): Promise<AdminRecoveryResult> {
+  const cleanAnswers = sanitizePostAnswers(params.answers);
+  const cleanSurvey = sanitizeSurveyResponses(params.surveyResponses);
+  if (cleanAnswers.length !== 20) {
+    throw new Error(`Post-Simulation requires 20 answers (got ${cleanAnswers.length}).`);
+  }
+  if (cleanSurvey.length !== 20) {
+    throw new Error(`Part IV Survey requires 20 ratings (got ${cleanSurvey.length}).`);
+  }
+  const cleanAccountKey =
+    record.accountKey && /^acc_[a-f0-9]{32}$/.test(record.accountKey)
+      ? record.accountKey
+      : await computeParticipantAccountKey(record.demographics.name || record.id);
+  const preCorrectCount = record.preAnswers.length;
+  const syntheticItem: PendingSyncItem = {
+    id: record.id,
+    kind: 'post',
+    createdAtMs: Date.now(),
+    account: {
+      accountKey: cleanAccountKey,
+      participant: record.participant,
+      submissionId: record.id,
+      demographics: record.demographics,
+      character: record.character,
+      preScorePercent: calculatePreScorePercent(record.preAnswers),
+      preAnsweredCount: preCorrectCount,
+      preDurationMs: record.preDurationMs,
+      postCompleted: false,
+      archiveStatus: record.archiveStatus,
+    },
+    result: {
+      accountKey: cleanAccountKey,
+      submissionId: record.id,
+      stageStatus: 'completed',
+      participant: record.participant,
+      demographics: record.demographics,
+      character: record.character,
+      durationMs: record.durationMs > 0 ? record.durationMs : 360000,
+      preDurationMs: record.preDurationMs,
+      surveyDurationMs: record.surveyDurationMs ?? 60000,
+      totalAnswered: 20,
+      roomOrder: sanitizeRoomOrder(
+        record.roomOrder.length > 0 ? record.roomOrder : undefined,
+        cleanAnswers
+      ),
+      preAnswers: record.preAnswers,
+      answers: cleanAnswers,
+      surveyResponses: cleanSurvey,
+      moveTimeMs: record.moveTimeMs > 0 ? record.moveTimeMs : 45000,
+      events: record.events,
+      samples: record.samples.map(
+        (s) => [s.t, s.x, s.z] as [number, number, number]
+      ),
+    },
+  };
+  return adminRecoverQueuedItem(syntheticItem, adminEmail, {
+    overrideAdminNotes: params.adminNotes.trim(),
+  });
 }
 
 export interface SyncRecoveryRecord {
@@ -1752,6 +2057,29 @@ export interface CloudMirrorResult {
   error?: string;
 }
 
+const KNOWN_CLOUD_RECOVERY_KEY = 'campus_quest_cloud_recovery_ids_v1';
+const knownCloudRecoveryIds = new Set<string>((() => {
+  if (typeof window === 'undefined' || !window.localStorage) return [];
+  try {
+    const raw = window.localStorage.getItem(KNOWN_CLOUD_RECOVERY_KEY);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+})());
+
+function rememberCloudRecoveryId(recoveryId: string): void {
+  knownCloudRecoveryIds.add(recoveryId);
+  if (typeof window === 'undefined' || !window.localStorage) return;
+  try {
+    const tail = Array.from(knownCloudRecoveryIds).slice(-100);
+    window.localStorage.setItem(KNOWN_CLOUD_RECOVERY_KEY, JSON.stringify(tail));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
 export async function reportPendingSyncItemToCloud(
   item: PendingSyncItem
 ): Promise<CloudMirrorResult> {
@@ -1772,6 +2100,27 @@ export async function reportPendingSyncItemToCloud(
     const lastError = (item.lastError ?? '').trim().slice(0, 450);
     const lastAttemptAtMs = clampEpochMs(item.lastAttemptAtMs, Date.now());
     const reportedDeviceLabel = getReportingDeviceLabel();
+
+    const tryUpdateExisting = async () => {
+      await updateDoc(ref, {
+        status: 'pending',
+        resolvedBy: '',
+        lastError,
+        lastAttemptAtMs,
+        reportedDeviceLabel,
+        updatedAt: serverTimestamp(),
+      });
+      rememberCloudRecoveryId(recoveryId);
+    };
+
+    if (knownCloudRecoveryIds.has(recoveryId)) {
+      try {
+        await tryUpdateExisting();
+        return { ok: true, recoveryId };
+      } catch {
+        // Fall through to full create/set if doc wasn't found or needs full payload
+      }
+    }
 
     const demoRaw = item.kind === 'pre' ? item.payload.demographics : item.account.demographics;
     const demographicsPayload = buildDemographicsPayload(demoRaw);
@@ -1854,7 +2203,6 @@ export async function reportPendingSyncItemToCloud(
         : 0;
     const queuedAtMs = clampEpochMs(item.createdAtMs, Date.now());
 
-    // Try setDoc first (handles non-existent doc via allow create cleanly without hitting resource == null in allow update)
     try {
       await setDoc(ref, {
         recoveryId,
@@ -1886,16 +2234,11 @@ export async function reportPendingSyncItemToCloud(
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
       });
+      rememberCloudRecoveryId(recoveryId);
       return { ok: true, recoveryId };
     } catch (createErr) {
-      // If the recovery doc already exists, update its pending error/device metadata
       try {
-        await updateDoc(ref, {
-          lastError,
-          lastAttemptAtMs,
-          reportedDeviceLabel,
-          updatedAt: serverTimestamp(),
-        });
+        await tryUpdateExisting();
         return { ok: true, recoveryId };
       } catch (updateErr) {
         const msg =
