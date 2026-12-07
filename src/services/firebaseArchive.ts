@@ -952,6 +952,7 @@ export async function adminRecoverQueuedItem(
       const cleanPreScore = Math.min(100, Math.max(0, Math.round(pre.preScorePercent)));
 
       const accSnap = await getDocFromServer(doc(db, ACCOUNTS_COLLECTION, pre.accountKey));
+      const cleanPreAnswers = sanitizePreAnswersForRecovery(pre.preAnswers);
       if (accSnap.exists() && accSnap.data().submissionId === subId) {
         await setDoc(doc(db, COLLECTION_NAME, subId), {
           accountKey: pre.accountKey,
@@ -963,13 +964,13 @@ export async function adminRecoverQueuedItem(
           preDurationMs: cleanPreDuration,
           totalAnswered: 0,
           roomOrder: [],
-          preAnswers: pre.preAnswers.slice(0, 20),
+          preAnswers: cleanPreAnswers,
           answers: [],
           moveTimeMs: 0,
           events: [],
           samples: [],
           archiveStatus: 'active' as ArchiveStatus,
-          adminNotes: 'Recovered by Admin from local device sync queue.',
+          adminNotes: 'Recovered by Admin from sync recovery queue.',
           editedBy: cleanEmail,
           createdAt: serverTimestamp(),
           updatedAt: serverTimestamp(),
@@ -1012,15 +1013,15 @@ export async function adminRecoverQueuedItem(
         preDurationMs: cleanPreDuration,
         totalAnswered: 0,
         roomOrder: [],
-        preAnswers: pre.preAnswers.slice(0, 20),
+        preAnswers: cleanPreAnswers,
         answers: [],
         moveTimeMs: 0,
         events: [],
         samples: [],
         archiveStatus: 'active' as ArchiveStatus,
         adminNotes: accSnap.exists()
-          ? 'Recovered by Admin from local device sync queue (separate record from earlier name match).'
-          : 'Recovered by Admin from local device sync queue.',
+          ? 'Recovered by Admin from sync recovery queue (separate record from earlier name match).'
+          : 'Recovered by Admin from sync recovery queue.',
         editedBy: cleanEmail,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1141,16 +1142,20 @@ export async function adminRecoverQueuedItem(
 
       const shouldUpdateAccount =
         accSnap.exists() && accSnap.data().submissionId === subId;
+      const accUpdatePayload: Record<string, unknown> = {
+        postCompleted: true,
+        archiveStatus: 'active' as ArchiveStatus,
+        character: avatar,
+        updatedAt: serverTimestamp(),
+      };
+      if (shouldUpdateAccount && inspectDemographicsIssue(accSnap.data().demographics)) {
+        accUpdatePayload.demographics = demographicsPayload;
+      }
 
       const batch = writeBatch(db);
       batch.update(doc(db, COLLECTION_NAME, subId), subUpdatePayload);
       if (shouldUpdateAccount) {
-        batch.update(doc(db, ACCOUNTS_COLLECTION, account.accountKey), {
-          postCompleted: true,
-          archiveStatus: 'active' as ArchiveStatus,
-          character: avatar,
-          updatedAt: serverTimestamp(),
-        });
+        batch.update(doc(db, ACCOUNTS_COLLECTION, account.accountKey), accUpdatePayload);
       }
 
       try {
@@ -1180,12 +1185,7 @@ export async function adminRecoverQueuedItem(
           activePath = `${ACCOUNTS_COLLECTION}/${account.accountKey}`;
           try {
             const singleAccBatch = writeBatch(db);
-            singleAccBatch.update(doc(db, ACCOUNTS_COLLECTION, account.accountKey), {
-              postCompleted: true,
-              archiveStatus: 'active' as ArchiveStatus,
-              character: avatar,
-              updatedAt: serverTimestamp(),
-            });
+            singleAccBatch.update(doc(db, ACCOUNTS_COLLECTION, account.accountKey), accUpdatePayload);
             await singleAccBatch.commit();
             return {
               outcome: 'synced',
@@ -1244,14 +1244,14 @@ export async function adminRecoverQueuedItem(
         surveyDurationMs: cleanSurveyDuration,
         totalAnswered: cleanAnswers.length,
         roomOrder: cleanRoomOrder,
-        preAnswers: (result.preAnswers ?? []).slice(0, 20),
+        preAnswers: sanitizePreAnswersForRecovery(result.preAnswers),
         answers: cleanAnswers,
         surveyResponses: cleanSurveyResponses,
         moveTimeMs: safeMoveTime,
         events: cleanEvents,
         samples: cleanSamples,
         archiveStatus: 'active' as ArchiveStatus,
-        adminNotes: 'Recovered complete record by Admin from local device sync queue.',
+        adminNotes: 'Recovered complete record by Admin from sync recovery queue.',
         editedBy: cleanEmail,
         createdAt: serverTimestamp(),
         updatedAt: serverTimestamp(),
@@ -1358,41 +1358,32 @@ function clampEpochMs(raw: unknown, fallback: number): number {
   return Math.min(9999999999999, Math.round(num));
 }
 
-export async function reportPendingSyncItemToCloud(item: PendingSyncItem): Promise<void> {
-  if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-  try {
-    const rawSubId =
-      item.kind === 'pre'
-        ? item.payload.submissionId
-        : item.account.submissionId || item.result.submissionId || item.id;
-    const cleanSubId = rawSubId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || 'SUB_UNKNOWN';
-    const recoveryId = getSyncRecoveryDocId(item.kind, cleanSubId);
-    const ref = doc(db, SYNC_RECOVERY_COLLECTION, recoveryId);
+export interface CloudMirrorResult {
+  ok: boolean;
+  recoveryId: string;
+  error?: string;
+}
 
-    const lastError = (item.lastError ?? '').trim().slice(0, 500);
+export async function reportPendingSyncItemToCloud(
+  item: PendingSyncItem
+): Promise<CloudMirrorResult> {
+  const rawSubId =
+    item.kind === 'pre'
+      ? item.payload.submissionId
+      : item.account.submissionId || item.result.submissionId || item.id;
+  const cleanSubId = rawSubId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120) || 'SUB_UNKNOWN';
+  const recoveryId = getSyncRecoveryDocId(item.kind, cleanSubId);
+
+  if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+    return { ok: false, recoveryId, error: 'Device is offline.' };
+  }
+
+  try {
+    await wakeFirestoreNetwork();
+    const ref = doc(db, SYNC_RECOVERY_COLLECTION, recoveryId);
+    const lastError = (item.lastError ?? '').trim().slice(0, 450);
     const lastAttemptAtMs = clampEpochMs(item.lastAttemptAtMs, Date.now());
     const reportedDeviceLabel = getReportingDeviceLabel();
-
-    try {
-      await updateDoc(ref, {
-        lastError,
-        lastAttemptAtMs,
-        reportedDeviceLabel,
-        updatedAt: serverTimestamp(),
-      });
-      return;
-    } catch (updateErr) {
-      const msg = updateErr instanceof Error ? updateErr.message : String(updateErr);
-      const code = (updateErr as { code?: string })?.code ?? '';
-      const isMissing =
-        code === 'not-found' ||
-        msg.toLowerCase().includes('no document to update') ||
-        msg.toLowerCase().includes('not-found');
-      if (!isMissing) {
-        // Likely already resolved/dismissed or network transient
-        return;
-      }
-    }
 
     const demoRaw = item.kind === 'pre' ? item.payload.demographics : item.account.demographics;
     const demographicsPayload = buildDemographicsPayload(demoRaw);
@@ -1475,38 +1466,64 @@ export async function reportPendingSyncItemToCloud(item: PendingSyncItem): Promi
         : 0;
     const queuedAtMs = clampEpochMs(item.createdAtMs, Date.now());
 
-    await setDoc(ref, {
-      recoveryId,
-      kind: item.kind,
-      status: 'pending',
-      submissionId: cleanSubId,
-      accountKey,
-      participant,
-      demographics: demographicsPayload,
-      character,
-      preScorePercent,
-      preAnsweredCount,
-      preDurationMs,
-      preAnswers,
-      durationMs,
-      surveyDurationMs,
-      totalAnswered: cleanAnswers.length,
-      roomOrder: cleanRoomOrder,
-      answers: cleanAnswers,
-      surveyResponses: cleanSurveyResponses,
-      moveTimeMs,
-      events: cleanEvents,
-      samples: cleanSamples,
-      lastError,
-      lastAttemptAtMs,
-      queuedAtMs,
-      reportedDeviceLabel,
-      resolvedBy: '',
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
-  } catch {
-    // Best-effort cloud recovery mirror; never disrupt participant UX
+    // Try setDoc first (handles non-existent doc via allow create cleanly without hitting resource == null in allow update)
+    try {
+      await setDoc(ref, {
+        recoveryId,
+        kind: item.kind,
+        status: 'pending',
+        submissionId: cleanSubId,
+        accountKey,
+        participant,
+        demographics: demographicsPayload,
+        character,
+        preScorePercent,
+        preAnsweredCount,
+        preDurationMs,
+        preAnswers,
+        durationMs,
+        surveyDurationMs,
+        totalAnswered: cleanAnswers.length,
+        roomOrder: cleanRoomOrder,
+        answers: cleanAnswers,
+        surveyResponses: cleanSurveyResponses,
+        moveTimeMs,
+        events: cleanEvents,
+        samples: cleanSamples,
+        lastError,
+        lastAttemptAtMs,
+        queuedAtMs,
+        reportedDeviceLabel,
+        resolvedBy: '',
+        createdAt: serverTimestamp(),
+        updatedAt: serverTimestamp(),
+      });
+      return { ok: true, recoveryId };
+    } catch (createErr) {
+      // If the recovery doc already exists, update its pending error/device metadata
+      try {
+        await updateDoc(ref, {
+          lastError,
+          lastAttemptAtMs,
+          reportedDeviceLabel,
+          updatedAt: serverTimestamp(),
+        });
+        return { ok: true, recoveryId };
+      } catch (updateErr) {
+        const msg =
+          updateErr instanceof Error
+            ? updateErr.message
+            : createErr instanceof Error
+              ? createErr.message
+              : String(updateErr);
+        console.warn('Cloud recovery mirror failed:', recoveryId, msg);
+        return { ok: false, recoveryId, error: msg };
+      }
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    console.warn('Cloud recovery mirror failed:', recoveryId, msg);
+    return { ok: false, recoveryId, error: msg };
   }
 }
 

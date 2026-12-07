@@ -148,6 +148,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [localQueueItems, setLocalQueueItems] = useState<PendingSyncItem[]>([]);
   const [cloudRecoveryItems, setCloudRecoveryItems] = useState<SyncRecoveryRecord[]>([]);
   const [cloudRecoveryError, setCloudRecoveryError] = useState<string | null>(null);
+  const [pushingToCloud, setPushingToCloud] = useState(false);
   const [flushingLocalQueue, setFlushingLocalQueue] = useState(false);
   const [localQueueStatus, setLocalQueueStatus] = useState<string | null>(null);
   const [recentSyncedItems, setRecentSyncedItems] = useState<AdminRecoveryResult[]>([]);
@@ -226,13 +227,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   useEffect(() => {
     if (!open || !authReady || !isAdmin || localQueueItems.length === 0) return;
-    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
-    for (const qItem of localQueueItems) {
-      const sig = `${qItem.id}:${qItem.kind}:${qItem.lastError ?? ''}`;
-      if (reportedLocalRef.current.has(sig)) continue;
-      reportedLocalRef.current.add(sig);
-      void reportPendingSyncItemToCloud(qItem);
-    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    let cancelled = false;
+    const mirrorAll = async () => {
+      for (const qItem of localQueueItems) {
+        const sig = `${qItem.id}:${qItem.kind}:${qItem.lastError ?? ''}`;
+        if (reportedLocalRef.current.has(sig)) continue;
+        reportedLocalRef.current.add(sig);
+        const res = await reportPendingSyncItemToCloud(qItem);
+        if (!cancelled && !res.ok && res.error) {
+          reportedLocalRef.current.delete(sig);
+          setCloudRecoveryError(`Could not upload ${res.recoveryId} to shared queue: ${res.error}`);
+        }
+      }
+    };
+    void mirrorAll();
+    return () => {
+      cancelled = true;
+    };
   }, [open, authReady, isAdmin, localQueueItems]);
 
   useEffect(() => {
@@ -819,6 +831,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
   };
 
+  const handlePushLocalToSharedCloud = async () => {
+    if (pushingToCloud || flushingLocalQueue) return;
+    const currentLocal = loadPendingSyncQueue();
+    if (currentLocal.length === 0) return;
+    setPushingToCloud(true);
+    setCloudRecoveryError(null);
+    setLocalQueueStatus(null);
+    let okCount = 0;
+    let firstErr: string | null = null;
+    try {
+      for (const qItem of currentLocal) {
+        const res = await reportPendingSyncItemToCloud(qItem);
+        if (res.ok) {
+          okCount += 1;
+        } else if (!firstErr && res.error) {
+          firstErr = res.error;
+        }
+      }
+      if (okCount === currentLocal.length) {
+        setLocalQueueStatus(
+          `Uploaded ${okCount} unsynced record${okCount > 1 ? 's' : ''} to the shared admin database.`
+        );
+      } else {
+        setCloudRecoveryError(
+          `Uploaded ${okCount}/${currentLocal.length} to shared database${firstErr ? ` · ${firstErr}` : ''}.`
+        );
+      }
+    } finally {
+      setPushingToCloud(false);
+    }
+  };
+
   const handleAdminRecoverSingleEntry = async (entry: {
     item: PendingSyncItem;
     localId?: string;
@@ -1288,9 +1332,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   </div>
                   {mergedRecoveryQueue.length > 0 && (
                     <div className="flex flex-wrap items-center gap-2">
+                      {mergedRecoveryQueue.some((e) => e.hasLocal && !e.hasCloud) && (
+                        <button
+                          type="button"
+                          disabled={pushingToCloud || flushingLocalQueue}
+                          onClick={() => void handlePushLocalToSharedCloud()}
+                          className="inline-flex items-center gap-1 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-60 transition-colors"
+                        >
+                          <RefreshCw
+                            className={`w-3 h-3 ${pushingToCloud ? 'animate-spin' : ''}`}
+                          />
+                          <span>{pushingToCloud ? 'Sending…' : 'Send Local to Shared DB'}</span>
+                        </button>
+                      )}
                       <button
                         type="button"
-                        disabled={flushingLocalQueue}
+                        disabled={flushingLocalQueue || pushingToCloud}
                         onClick={() => void handleAdminFlushQueue()}
                         className="inline-flex items-center gap-1 rounded-lg bg-amber-600 hover:bg-amber-700 px-2.5 py-1 text-[11px] font-semibold text-white disabled:opacity-60 transition-colors"
                       >

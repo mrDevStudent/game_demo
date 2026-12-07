@@ -414,6 +414,9 @@ export default function App() {
     try {
       await wakeFirestoreNetwork();
       for (const item of initialQueue) {
+        if (item.lastError) {
+          void reportPendingSyncItemToCloud(item);
+        }
         const writePromise: Promise<unknown> =
           item.kind === 'pre'
             ? savePreSimulationAccount(item.payload)
