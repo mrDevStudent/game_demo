@@ -9,6 +9,7 @@ import {
 } from 'firebase/auth';
 import {
   collection,
+  deleteField,
   doc,
   enableNetwork,
   getDoc,
@@ -124,6 +125,16 @@ export function handleFirestoreError(
   operationType: OperationType,
   path: string | null
 ): never {
+  if (error instanceof Error && error.message.startsWith('{')) {
+    try {
+      const parsed = JSON.parse(error.message) as Partial<FirestoreErrorInfo>;
+      if (parsed && typeof parsed === 'object' && 'operationType' in parsed && 'authInfo' in parsed) {
+        throw error;
+      }
+    } catch (rethrowOrParseErr) {
+      if (rethrowOrParseErr === error) throw error;
+    }
+  }
   const errInfo: FirestoreErrorInfo = {
     error: error instanceof Error ? error.message : String(error),
     authInfo: {
@@ -705,11 +716,14 @@ function inspectDemographicsIssue(d: unknown): string | null {
   if (typeof obj.name !== 'string' || obj.name.length < 1 || obj.name.length > 80) {
     return 'demographics.name invalid';
   }
-  if (typeof obj.age !== 'number' || obj.age < 7 || obj.age > 99) {
+  if (typeof obj.age !== 'number' || !Number.isFinite(obj.age) || obj.age < 7 || obj.age > 99) {
     return `demographics.age invalid (${String(obj.age)})`;
   }
   if (obj.gender !== 'female' && obj.gender !== 'male' && obj.gender !== 'other') {
     return `demographics.gender invalid (${String(obj.gender)})`;
+  }
+  if ('genderOther' in obj && (typeof obj.genderOther !== 'string' || obj.genderOther.length > 60)) {
+    return `demographics.genderOther invalid (${typeof obj.genderOther})`;
   }
   if (
     obj.gender === 'other' &&
@@ -756,7 +770,93 @@ const ALLOWED_SUBMISSION_KEYS = new Set([
   'updatedAt',
 ]);
 
-function inspectExistingSubmissionIssues(
+const ALLOWED_PARTICIPANT_ACCOUNT_KEYS = new Set([
+  'accountKey',
+  'participant',
+  'submissionId',
+  'demographics',
+  'character',
+  'preScorePercent',
+  'preAnsweredCount',
+  'preDurationMs',
+  'postCompleted',
+  'archiveStatus',
+  'createdAt',
+  'updatedAt',
+]);
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return Boolean(value) && typeof value === 'object' && !Array.isArray(value);
+}
+
+function inspectParticipantAccountDoc(
+  acc: Record<string, unknown>,
+  expectedAccountKey: string,
+  expectedSubmissionId: string
+): string | null {
+  const extraKeys = Object.keys(acc).filter((k) => !ALLOWED_PARTICIPANT_ACCOUNT_KEYS.has(k));
+  if (extraKeys.length > 0) {
+    return `Account has disallowed field(s): ${extraKeys.join(', ')}.`;
+  }
+  if (acc.archiveStatus === 'archived') {
+    return `Account is archived on server. Restore it in Admin Dashboard to sync.`;
+  }
+  if (acc.archiveStatus !== undefined && acc.archiveStatus !== 'active') {
+    return `Account archiveStatus is "${String(acc.archiveStatus)}".`;
+  }
+  if (acc.accountKey !== expectedAccountKey || !/^acc_[a-f0-9]{32}$/.test(String(acc.accountKey ?? ''))) {
+    return `Account key mismatch (${String(acc.accountKey ?? 'missing')}).`;
+  }
+  if (
+    typeof acc.participant !== 'string' ||
+    acc.participant.length < 6 ||
+    acc.participant.length > 12 ||
+    !/^[A-Z0-9]+$/.test(acc.participant)
+  ) {
+    return `Account participant code invalid (${String(acc.participant ?? 'missing')}).`;
+  }
+  if (acc.submissionId !== expectedSubmissionId) {
+    return `Account submission ID mismatch: server has ${String(acc.submissionId ?? 'none')}, queue has ${expectedSubmissionId}.`;
+  }
+  if (acc.postCompleted === true) {
+    return `Account already marked Post-Completed on server under ${String(acc.submissionId ?? '?')}.`;
+  }
+  if (acc.postCompleted !== false) {
+    return `Account postCompleted is ${String(acc.postCompleted ?? 'missing')}.`;
+  }
+  if (acc.character !== 'female' && acc.character !== 'male') {
+    return `Account character is invalid (${String(acc.character ?? 'missing')}).`;
+  }
+  if (
+    typeof acc.preScorePercent !== 'number' ||
+    !Number.isFinite(acc.preScorePercent) ||
+    acc.preScorePercent < 0 ||
+    acc.preScorePercent > 100
+  ) {
+    return `Account preScorePercent out of range (${String(acc.preScorePercent ?? 'missing')}).`;
+  }
+  if (acc.preAnsweredCount !== 20) {
+    return `Account preAnsweredCount is ${String(acc.preAnsweredCount ?? 'missing')} instead of 20.`;
+  }
+  if (
+    typeof acc.preDurationMs !== 'number' ||
+    !Number.isFinite(acc.preDurationMs) ||
+    acc.preDurationMs < 0 ||
+    acc.preDurationMs > 7200000
+  ) {
+    return `Account preDurationMs out of range (${String(acc.preDurationMs ?? 'missing')}).`;
+  }
+  if (!(acc.createdAt instanceof Timestamp)) {
+    return `Account is missing valid server createdAt timestamp.`;
+  }
+  const demoIssue = inspectDemographicsIssue(acc.demographics);
+  if (demoIssue) {
+    return `Account ${demoIssue}.`;
+  }
+  return null;
+}
+
+export function inspectExistingSubmissionIssues(
   s: Record<string, unknown>,
   account: ParticipantAccount,
   checkStage2Fields: boolean
@@ -768,10 +868,18 @@ function inspectExistingSubmissionIssues(
   if (!(s.createdAt instanceof Timestamp)) {
     return 'Submission is missing valid server createdAt timestamp.';
   }
-  if (typeof s.participant !== 'string' || s.participant !== account.participant) {
-    return `Submission participant code (${String(s.participant ?? 'none')}) does not match ${account.participant}.`;
+  if (
+    typeof s.participant !== 'string' ||
+    s.participant.length < 6 ||
+    s.participant.length > 12 ||
+    !/^[A-Z0-9]+$/.test(s.participant)
+  ) {
+    return `Submission participant code invalid (${String(s.participant ?? 'none')}).`;
   }
-  if (s.accountKey !== account.accountKey) {
+  if (s.participant !== account.participant) {
+    return `Submission participant code (${s.participant}) does not match ${account.participant}.`;
+  }
+  if (s.accountKey !== account.accountKey || !/^acc_[a-f0-9]{32}$/.test(String(s.accountKey ?? ''))) {
     return `Submission accountKey (${String(s.accountKey ?? 'none')}) does not match ${account.accountKey}.`;
   }
   if (s.stageStatus === 'completed') {
@@ -786,11 +894,14 @@ function inspectExistingSubmissionIssues(
   if (s.archiveStatus !== 'active') {
     return `Submission archiveStatus is "${String(s.archiveStatus ?? 'missing')}".`;
   }
-  if (typeof s.adminNotes !== 'string') {
-    return 'Submission is missing adminNotes string.';
+  if (typeof s.adminNotes !== 'string' || s.adminNotes.length > 1000) {
+    return 'Submission adminNotes is missing or exceeds 1000 characters.';
   }
-  if (typeof s.editedBy !== 'string') {
-    return 'Submission is missing editedBy string.';
+  if (typeof s.editedBy !== 'string' || s.editedBy.length > 160) {
+    return 'Submission editedBy is missing or exceeds 160 characters.';
+  }
+  if (s.character !== 'female' && s.character !== 'male') {
+    return `Submission character invalid (${String(s.character ?? 'missing')}).`;
   }
   const demoIssue = inspectDemographicsIssue(s.demographics);
   if (demoIssue) {
@@ -798,12 +909,195 @@ function inspectExistingSubmissionIssues(
   }
   if (
     s.preDurationMs !== undefined &&
-    (typeof s.preDurationMs !== 'number' || s.preDurationMs < 0 || s.preDurationMs > 7200000)
+    (typeof s.preDurationMs !== 'number' ||
+      !Number.isFinite(s.preDurationMs) ||
+      s.preDurationMs < 0 ||
+      s.preDurationMs > 7200000)
   ) {
     return `Submission preDurationMs out of range (${String(s.preDurationMs)}).`;
   }
-  if (s.preAnswers !== undefined && (!Array.isArray(s.preAnswers) || s.preAnswers.length > 20)) {
+  if (
+    s.preAnswers !== undefined &&
+    (!Array.isArray(s.preAnswers) ||
+      s.preAnswers.length > 20 ||
+      (s.preAnswers.length > 0 && !isPlainObject(s.preAnswers[0])))
+  ) {
     return `Submission preAnswers invalid (${Array.isArray(s.preAnswers) ? s.preAnswers.length : typeof s.preAnswers}).`;
+  }
+  if (
+    s.distance !== undefined &&
+    (typeof s.distance !== 'number' || !Number.isFinite(s.distance) || s.distance < 0 || s.distance > 50000)
+  ) {
+    return `Submission distance out of range (${String(s.distance)}).`;
+  }
+  if (
+    s.surveyDurationMs !== undefined &&
+    (typeof s.surveyDurationMs !== 'number' ||
+      !Number.isFinite(s.surveyDurationMs) ||
+      s.surveyDurationMs < 0 ||
+      s.surveyDurationMs > 7200000)
+  ) {
+    return `Submission surveyDurationMs out of range (${String(s.surveyDurationMs)}).`;
+  }
+  if (
+    s.surveyResponses !== undefined &&
+    (!Array.isArray(s.surveyResponses) ||
+      s.surveyResponses.length > 20 ||
+      (s.surveyResponses.length > 0 && !isPlainObject(s.surveyResponses[0])))
+  ) {
+    return `Submission surveyResponses invalid (${Array.isArray(s.surveyResponses) ? s.surveyResponses.length : typeof s.surveyResponses}).`;
+  }
+  return null;
+}
+
+export function inspectArchiveRecordIssues(record: QuestArchiveRecord): string | null {
+  if (record.archiveStatus === 'archived') {
+    return 'Archived on server (restore to sync)';
+  }
+  if (!/^[A-Z0-9]{6,12}$/.test(record.participant)) {
+    return `Invalid participant code "${record.participant}"`;
+  }
+  if (!record.accountKey || !/^acc_[a-f0-9]{32}$/.test(record.accountKey)) {
+    return `Missing/invalid accountKey on server record`;
+  }
+  const demoIssue = inspectDemographicsIssue(record.demographics);
+  if (demoIssue) {
+    return demoIssue;
+  }
+  if (record.preDurationMs < 0 || record.preDurationMs > 7200000) {
+    return `Invalid preDurationMs (${record.preDurationMs})`;
+  }
+  if (record.preAnswers.length > 20) {
+    return `preAnswers exceeds 20 items (${record.preAnswers.length})`;
+  }
+  if (record.adminNotes.length > 1000 || record.editedBy.length > 160) {
+    return `adminNotes or editedBy exceeds max length`;
+  }
+  return null;
+}
+
+const REQUIRED_SUBMISSION_KEYS = [
+  'participant',
+  'demographics',
+  'character',
+  'durationMs',
+  'totalAnswered',
+  'roomOrder',
+  'answers',
+  'moveTimeMs',
+  'events',
+  'samples',
+  'archiveStatus',
+  'adminNotes',
+  'editedBy',
+  'createdAt',
+  'updatedAt',
+] as const;
+
+function inspectMergedSubmissionRuleIssues(
+  merged: Record<string, unknown>,
+  existingData: Record<string, unknown>,
+  expectedEmail: string
+): string | null {
+  for (const reqKey of REQUIRED_SUBMISSION_KEYS) {
+    if (!(reqKey in merged)) {
+      return `Merged submission missing required field "${reqKey}".`;
+    }
+  }
+  const extraKeys = Object.keys(merged).filter((k) => !ALLOWED_SUBMISSION_KEYS.has(k));
+  if (extraKeys.length > 0) {
+    return `Merged submission has disallowed field(s): ${extraKeys.join(', ')}.`;
+  }
+  if (
+    'accountKey' in merged &&
+    (typeof merged.accountKey !== 'string' || !/^acc_[a-f0-9]{32}$/.test(merged.accountKey))
+  ) {
+    return `Merged accountKey invalid (${String(merged.accountKey)}).`;
+  }
+  if (merged.stageStatus !== 'completed') {
+    return `Merged stageStatus invalid (${String(merged.stageStatus)}).`;
+  }
+  if (
+    typeof merged.participant !== 'string' ||
+    !/^[A-Z0-9]{6,12}$/.test(merged.participant) ||
+    merged.participant !== existingData.participant
+  ) {
+    return `Merged participant mismatch (${String(merged.participant)} vs ${String(existingData.participant)}).`;
+  }
+  const demoIssue = inspectDemographicsIssue(merged.demographics);
+  if (demoIssue) {
+    return `Merged ${demoIssue}.`;
+  }
+  if (merged.character !== 'female' && merged.character !== 'male') {
+    return `Merged character invalid (${String(merged.character)}).`;
+  }
+  for (const numKey of ['durationMs', 'preDurationMs', 'surveyDurationMs', 'moveTimeMs'] as const) {
+    if (numKey in merged) {
+      const val = merged[numKey];
+      if (typeof val !== 'number' || !Number.isFinite(val) || val < 0 || val > 7200000) {
+        return `Merged ${numKey} out of range (${String(val)}).`;
+      }
+    }
+  }
+  if (
+    typeof merged.totalAnswered !== 'number' ||
+    !Number.isFinite(merged.totalAnswered) ||
+    merged.totalAnswered < 0 ||
+    merged.totalAnswered > 20
+  ) {
+    return `Merged totalAnswered out of range (${String(merged.totalAnswered)}).`;
+  }
+  if (
+    !Array.isArray(merged.roomOrder) ||
+    merged.roomOrder.length > 4 ||
+    (merged.roomOrder.length > 0 && typeof merged.roomOrder[0] !== 'string')
+  ) {
+    return `Merged roomOrder invalid.`;
+  }
+  for (const listCheck of [
+    { key: 'preAnswers', max: 20, optional: true },
+    { key: 'answers', max: 20, optional: false },
+    { key: 'surveyResponses', max: 20, optional: true },
+    { key: 'events', max: 500, optional: false },
+    { key: 'samples', max: 1500, optional: false },
+  ] as const) {
+    if (listCheck.key in merged) {
+      const val = merged[listCheck.key];
+      if (
+        !Array.isArray(val) ||
+        val.length > listCheck.max ||
+        (val.length > 0 && !isPlainObject(val[0]))
+      ) {
+        return `Merged ${listCheck.key} invalid (${Array.isArray(val) ? val.length : typeof val}).`;
+      }
+    } else if (!listCheck.optional) {
+      return `Merged ${listCheck.key} missing.`;
+    }
+  }
+  if (
+    'distance' in merged &&
+    (typeof merged.distance !== 'number' ||
+      !Number.isFinite(merged.distance) ||
+      merged.distance < 0 ||
+      merged.distance > 50000)
+  ) {
+    return `Merged distance invalid (${String(merged.distance)}).`;
+  }
+  if (merged.archiveStatus !== 'active' && merged.archiveStatus !== 'archived') {
+    return `Merged archiveStatus invalid (${String(merged.archiveStatus)}).`;
+  }
+  if (typeof merged.adminNotes !== 'string' || merged.adminNotes.length > 1000) {
+    return `Merged adminNotes invalid.`;
+  }
+  if (
+    typeof merged.editedBy !== 'string' ||
+    merged.editedBy.length > 160 ||
+    merged.editedBy.toLowerCase() !== expectedEmail.toLowerCase()
+  ) {
+    return `Merged editedBy (${String(merged.editedBy)}) does not match signed-in admin (${expectedEmail}).`;
+  }
+  if (!(merged.createdAt instanceof Timestamp) || merged.createdAt !== existingData.createdAt) {
+    return `Merged createdAt missing or mutated.`;
   }
   return null;
 }
@@ -830,9 +1124,46 @@ export async function savePostSimulationForAccount(
   const cleanEvents = sanitizeEvents(result.events);
   const cleanSamples = downsampleSpatialSamples(result.samples);
 
+  if (!/^acc_[a-f0-9]{32}$/.test(account.accountKey)) {
+    handleFirestoreError(
+      new Error(`Invalid accountKey "${String(account.accountKey)}" for ${account.participant}.`),
+      OperationType.UPDATE,
+      `${ACCOUNTS_COLLECTION}/${account.accountKey}`
+    );
+  }
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(account.submissionId)) {
+    handleFirestoreError(
+      new Error(`Invalid submissionId "${String(account.submissionId)}".`),
+      OperationType.UPDATE,
+      path
+    );
+  }
+  if (cleanAnswers.length !== 20) {
+    handleFirestoreError(
+      new Error(`Post-Simulation only recorded ${cleanAnswers.length}/20 items.`),
+      OperationType.UPDATE,
+      path
+    );
+  }
+  if (cleanSurveyResponses.length !== 20) {
+    handleFirestoreError(
+      new Error(`Part IV Survey only recorded ${cleanSurveyResponses.length}/20 items.`),
+      OperationType.UPDATE,
+      path
+    );
+  }
+  if (cleanRoomOrder.length === 0) {
+    handleFirestoreError(
+      new Error(`Room visit order is empty.`),
+      OperationType.UPDATE,
+      path
+    );
+  }
+
   const batch = writeBatch(db);
 
   batch.update(doc(db, COLLECTION_NAME, account.submissionId), {
+    accountKey: account.accountKey,
     stageStatus: 'completed' as SubmissionStageStatus,
     character: avatar,
     durationMs: safeDuration,
@@ -859,37 +1190,27 @@ export async function savePostSimulationForAccount(
     return account.submissionId;
   } catch (error) {
     let diagnostic: string | null = null;
+    let diagnosticPath = path;
     try {
       const existingSnap = await getDocFromServer(doc(db, ACCOUNTS_COLLECTION, account.accountKey));
       if (existingSnap.exists()) {
         const acc = existingSnap.data();
         if (acc.postCompleted === true && acc.submissionId === account.submissionId) {
+          void markCloudRecoveryResolved(account.submissionId, 'post', 'resolved');
           return account.submissionId;
         }
-        if (acc.archiveStatus === 'archived') {
-          diagnostic = `Account "${account.demographics.name}" (${account.participant}) is archived on server. Restore it in Admin Dashboard to sync.`;
-        } else if (acc.submissionId !== account.submissionId) {
-          diagnostic = `Account submission ID mismatch: server has ${String(acc.submissionId ?? 'none')}, queue has ${account.submissionId}.`;
-        } else if (acc.postCompleted === true) {
-          diagnostic = `Account already marked Post-Completed on server under ${String(acc.submissionId ?? '?')}.`;
-        } else if (acc.preAnsweredCount !== 20) {
-          diagnostic = `Account preAnsweredCount is ${String(acc.preAnsweredCount ?? 'missing')} instead of 20.`;
-        } else {
-          const accDemoIssue = inspectDemographicsIssue(acc.demographics);
-          if (accDemoIssue) {
-            diagnostic = `Account ${accDemoIssue}.`;
-          }
+        const accIssue = inspectParticipantAccountDoc(
+          acc,
+          account.accountKey,
+          account.submissionId
+        );
+        if (accIssue) {
+          diagnostic = `${account.demographics.name} (${account.participant}): ${accIssue}`;
+          diagnosticPath = `${ACCOUNTS_COLLECTION}/${account.accountKey}`;
         }
       } else {
         diagnostic = `Participant account (${account.accountKey}) was not found on server.`;
-      }
-
-      if (!diagnostic && cleanAnswers.length !== 20) {
-        diagnostic = `Post-Simulation only recorded ${cleanAnswers.length}/20 items.`;
-      } else if (!diagnostic && cleanSurveyResponses.length !== 20) {
-        diagnostic = `Survey only recorded ${cleanSurveyResponses.length}/20 items.`;
-      } else if (!diagnostic && cleanRoomOrder.length === 0) {
-        diagnostic = `Room visit order is empty.`;
+        diagnosticPath = `${ACCOUNTS_COLLECTION}/${account.accountKey}`;
       }
 
       if (!diagnostic && auth.currentUser) {
@@ -908,7 +1229,7 @@ export async function savePostSimulationForAccount(
       // Ignore verification lookup error and fall back to original write error
     }
     if (diagnostic) {
-      handleFirestoreError(new Error(diagnostic), OperationType.UPDATE, path);
+      handleFirestoreError(new Error(diagnostic), OperationType.UPDATE, diagnosticPath);
     }
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -1120,11 +1441,34 @@ export async function adminRecoverQueuedItem(
         updatedAt: serverTimestamp(),
       };
 
-      if (!existingData.accountKey) {
+      // Strip any disallowed legacy fields or invalid distance via deleteField()
+      const removedKeys = new Set<string>();
+      for (const existingKey of Object.keys(existingData)) {
+        if (!ALLOWED_SUBMISSION_KEYS.has(existingKey)) {
+          subUpdatePayload[existingKey] = deleteField();
+          removedKeys.add(existingKey);
+        }
+      }
+      if (
+        existingData.distance !== undefined &&
+        (typeof existingData.distance !== 'number' ||
+          !Number.isFinite(existingData.distance) ||
+          existingData.distance < 0 ||
+          existingData.distance > 50000)
+      ) {
+        subUpdatePayload.distance = deleteField();
+        removedKeys.add('distance');
+      }
+
+      if (
+        typeof existingData.accountKey !== 'string' ||
+        !/^acc_[a-f0-9]{32}$/.test(existingData.accountKey)
+      ) {
         subUpdatePayload.accountKey = account.accountKey;
       }
       if (
         typeof existingData.preDurationMs !== 'number' ||
+        !Number.isFinite(existingData.preDurationMs) ||
         existingData.preDurationMs < 0 ||
         existingData.preDurationMs > 7200000
       ) {
@@ -1136,8 +1480,19 @@ export async function adminRecoverQueuedItem(
       if (inspectDemographicsIssue(existingData.demographics)) {
         subUpdatePayload.demographics = demographicsPayload;
       }
-      if (Array.isArray(existingData.preAnswers) && existingData.preAnswers.length > 20) {
-        subUpdatePayload.preAnswers = existingData.preAnswers.slice(0, 20);
+      if (
+        existingData.preAnswers !== undefined &&
+        (!Array.isArray(existingData.preAnswers) ||
+          existingData.preAnswers.length > 20 ||
+          (existingData.preAnswers.length > 0 && !isPlainObject(existingData.preAnswers[0])))
+      ) {
+        subUpdatePayload.preAnswers = sanitizePreAnswersForRecovery(
+          result.preAnswers.length > 0
+            ? result.preAnswers
+            : Array.isArray(existingData.preAnswers)
+              ? (existingData.preAnswers as PreSimulationAnswer[])
+              : []
+        );
       }
 
       const shouldUpdateAccount =
@@ -1158,6 +1513,16 @@ export async function adminRecoverQueuedItem(
         batch.update(doc(db, ACCOUNTS_COLLECTION, account.accountKey), accUpdatePayload);
       }
 
+      const simulatedMerged: Record<string, unknown> = { ...existingData };
+      for (const [k, v] of Object.entries(subUpdatePayload)) {
+        if (removedKeys.has(k)) {
+          delete simulatedMerged[k];
+        } else {
+          simulatedMerged[k] = v;
+        }
+      }
+      simulatedMerged.updatedAt = Timestamp.now();
+
       try {
         await batch.commit();
         return {
@@ -1174,9 +1539,24 @@ export async function adminRecoverQueuedItem(
           singleSubBatch.update(doc(db, COLLECTION_NAME, subId), subUpdatePayload);
           await singleSubBatch.commit();
         } catch (subErr) {
+          if (!auth.currentUser || !auth.currentUser.emailVerified || !cleanEmail) {
+            handleFirestoreError(
+              new Error('Admin Google account is not signed in or email is unverified.'),
+              OperationType.UPDATE,
+              activePath
+            );
+          }
           const issue = inspectExistingSubmissionIssues(existingData, account, false);
           if (issue) {
             handleFirestoreError(new Error(issue), OperationType.UPDATE, activePath);
+          }
+          const mergedIssue = inspectMergedSubmissionRuleIssues(
+            simulatedMerged,
+            existingData,
+            cleanEmail
+          );
+          if (mergedIssue) {
+            handleFirestoreError(new Error(mergedIssue), OperationType.UPDATE, activePath);
           }
           handleFirestoreError(subErr, OperationType.UPDATE, activePath);
         }
@@ -1195,6 +1575,14 @@ export async function adminRecoverQueuedItem(
               kind: 'post',
             };
           } catch (accErr) {
+            const accIssue = inspectParticipantAccountDoc(
+              { ...accSnap.data(), postCompleted: false },
+              account.accountKey,
+              subId
+            );
+            if (accIssue) {
+              handleFirestoreError(new Error(accIssue), OperationType.UPDATE, activePath);
+            }
             handleFirestoreError(accErr, OperationType.UPDATE, activePath);
           }
         }

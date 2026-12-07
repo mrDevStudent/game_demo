@@ -39,6 +39,7 @@ import {
   adminRecoverQueuedItem,
   AdminRecoveryResult,
   checkIsAdminUser,
+  inspectArchiveRecordIssues,
   markCloudRecoveryResolved,
   reportPendingSyncItemToCloud,
   setActiveSimulationStage,
@@ -796,12 +797,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             latestErr = msg;
             if (entry.localId) {
               updatePendingSyncItemError(entry.localId, msg);
-              void reportPendingSyncItemToCloud({
-                ...entry.item,
-                lastError: msg,
-                lastAttemptAtMs: Date.now(),
-              });
             }
+            void reportPendingSyncItemToCloud({
+              ...entry.item,
+              lastError: msg,
+              lastAttemptAtMs: Date.now(),
+            });
           }
         }
       }
@@ -1398,6 +1399,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           ? qItem.payload.submissionId
                           : qItem.account.submissionId;
                       const exactServerMatch = records.find((r) => r.id === subId);
+                      const exactServerIssue = exactServerMatch
+                        ? inspectArchiveRecordIssues(exactServerMatch)
+                        : null;
                       const nameServerMatch = !exactServerMatch
                         ? records.find(
                             (r) =>
@@ -1430,6 +1434,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             {section && <span>{section} ·</span>}
                             <span>{serverHint}</span>
                           </div>
+                          {exactServerIssue && (
+                            <span className="block text-[10px] font-medium text-amber-800 dark:text-amber-200 break-words">
+                              Server check: {exactServerIssue}
+                            </span>
+                          )}
                           <div className="flex flex-wrap items-center gap-1 text-[9.5px] font-semibold">
                             {entry.hasCloud && (
                               <span className="rounded bg-violet-100 dark:bg-violet-500/20 px-1.5 py-0.5 text-violet-800 dark:text-violet-200">

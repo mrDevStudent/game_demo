@@ -424,6 +424,14 @@ export default function App() {
         try {
           await withArchiveTimeout(writePromise, BACKGROUND_SYNC_TIMEOUT_MS);
           removePendingSyncItem(item.id);
+          if (item.kind === 'post') {
+            upsertCachedAccount({
+              ...item.account,
+              character: item.result.character,
+              postCompleted: true,
+              updatedAtMs: Date.now(),
+            });
+          }
           void markCloudRecoveryResolved(
             item.kind === 'pre'
               ? item.payload.submissionId
@@ -449,6 +457,14 @@ export default function App() {
             void writePromise
               .then(() => {
                 removePendingSyncItem(item.id);
+                if (item.kind === 'post') {
+                  upsertCachedAccount({
+                    ...item.account,
+                    character: item.result.character,
+                    postCompleted: true,
+                    updatedAtMs: Date.now(),
+                  });
+                }
                 void markCloudRecoveryResolved(
                   item.kind === 'pre'
                     ? item.payload.submissionId
@@ -696,7 +712,7 @@ export default function App() {
     setPhase('pre_playing');
   }, []);
 
-  const persistPreSimulation = useCallback(async (payload: PreSimulationResult) => {
+  const persistPreSimulation = useCallback(async (payload: PreSimulationResult): Promise<boolean> => {
     upsertCachedAccount({
       accountKey: payload.accountKey,
       participant: payload.participant,
@@ -726,7 +742,7 @@ export default function App() {
 
     if (typeof navigator !== 'undefined' && !navigator.onLine) {
       setArchiveState('offline_queued');
-      return;
+      return false;
     }
 
     void wakeFirestoreNetwork();
@@ -741,6 +757,7 @@ export default function App() {
       setArchiveConfirmed(true);
       setArchiveState('saved');
       setArchiveError(null);
+      return true;
     } catch (err) {
       const queuedAtMs = Date.now();
       setPendingSyncCount(loadPendingSyncQueue().length);
@@ -793,6 +810,7 @@ export default function App() {
         });
         setArchiveError(msg);
       }
+      return false;
     }
   }, []);
 
@@ -888,14 +906,8 @@ export default function App() {
   );
 
   const persistPostResult = useCallback(
-    async (questResult: QuestResult, account: ParticipantAccount) => {
+    async (questResult: QuestResult, account: ParticipantAccount): Promise<boolean> => {
       const syncId = account.submissionId || `post_${account.accountKey}`;
-      upsertCachedAccount({
-        ...account,
-        character: questResult.character,
-        postCompleted: true,
-        updatedAtMs: Date.now(),
-      });
 
       enqueuePendingSync({
         id: syncId,
@@ -913,7 +925,7 @@ export default function App() {
 
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
         setArchiveState('offline_queued');
-        return;
+        return false;
       }
 
       void wakeFirestoreNetwork();
@@ -922,12 +934,19 @@ export default function App() {
       try {
         await withArchiveTimeout(writePromise, ARCHIVE_TIMEOUT_MS);
         removePendingSyncItem(syncId);
+        upsertCachedAccount({
+          ...account,
+          character: questResult.character,
+          postCompleted: true,
+          updatedAtMs: Date.now(),
+        });
         void markCloudRecoveryResolved(account.submissionId || syncId, 'post', 'resolved');
         setPendingSyncCount(loadPendingSyncQueue().length);
         archiveConfirmedRef.current = true;
         setArchiveConfirmed(true);
         setArchiveState('saved');
         setArchiveError(null);
+        return true;
       } catch (err) {
         const queuedAtMs = Date.now();
         setPendingSyncCount(loadPendingSyncQueue().length);
@@ -948,6 +967,12 @@ export default function App() {
           void writePromise
             .then(() => {
               removePendingSyncItem(syncId);
+              upsertCachedAccount({
+                ...account,
+                character: questResult.character,
+                postCompleted: true,
+                updatedAtMs: Date.now(),
+              });
               void markCloudRecoveryResolved(account.submissionId || syncId, 'post', 'resolved');
               setPendingSyncCount(loadPendingSyncQueue().length);
               archiveConfirmedRef.current = true;
@@ -983,6 +1008,7 @@ export default function App() {
           });
           setArchiveError(msg);
         }
+        return false;
       }
     },
     []
@@ -1252,7 +1278,10 @@ export default function App() {
           .map((item) => item.payload.accountKey)
       );
       const pendingPostAccounts = pendingQueue
-        .filter((item): item is Extract<typeof item, { kind: 'post' }> => item.kind === 'post')
+        .filter(
+          (item): item is Extract<typeof item, { kind: 'post' }> =>
+            item.kind === 'post' && !item.lastError
+        )
         .map((item) => ({ ...item.account, postCompleted: true }));
       const pendingLocalAccounts = [
         ...cachedActive.filter((acc) => pendingPreKeys.has(acc.accountKey)),
@@ -1292,14 +1321,15 @@ export default function App() {
             removeCachedAccount(remote.accountKey);
             return includeArchived ? remote : null;
           }
-          const hasPendingPostSync = loadPendingSyncQueue().some(
+          const hasPendingPostWithoutError = loadPendingSyncQueue().some(
             (item) =>
               item.kind === 'post' &&
+              !item.lastError &&
               (item.account.accountKey === remote.accountKey ||
                 item.account.submissionId === remote.submissionId)
           );
           const finalAcc =
-            hasPendingPostSync && !remote.postCompleted
+            hasPendingPostWithoutError && !remote.postCompleted
               ? { ...remote, postCompleted: true }
               : remote;
           upsertCachedAccount(finalAcc);
@@ -1581,7 +1611,11 @@ export default function App() {
             archiveError={archiveError}
             onRetryArchive={() => {
               if (preResult) {
-                void persistPreSimulation(preResult).then(() => flushPendingSyncQueue());
+                void persistPreSimulation(preResult).then((ok) => {
+                  if (ok && loadPendingSyncQueue().length > 0) {
+                    return flushPendingSyncQueue();
+                  }
+                });
               } else {
                 void flushPendingSyncQueue();
               }
@@ -1655,7 +1689,11 @@ export default function App() {
             archiveError={archiveError}
             onRetryArchive={() => {
               if (result && activeAccount) {
-                void persistPostResult(result, activeAccount).then(() => flushPendingSyncQueue());
+                void persistPostResult(result, activeAccount).then((ok) => {
+                  if (ok && loadPendingSyncQueue().length > 0) {
+                    return flushPendingSyncQueue();
+                  }
+                });
               } else {
                 void flushPendingSyncQueue();
               }
