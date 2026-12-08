@@ -354,7 +354,7 @@
       "properties": {
         "eventType": {
           "type": "string",
-          "enum": ["entered_pre", "completed_pre", "entered_post", "entered_survey", "completed_post_survey"],
+          "enum": ["entered_pre", "completed_pre", "entered_post", "entered_survey", "completed_post_survey", "post_save_failed"],
           "description": "Participant lifecycle milestone."
         },
         "accountKey": {

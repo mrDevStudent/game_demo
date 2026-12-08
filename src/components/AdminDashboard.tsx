@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { User } from 'firebase/auth';
 import {
   Activity,
+  AlertTriangle,
   Archive,
   ArchiveRestore,
   Check,
@@ -55,6 +56,7 @@ import {
   syncArchivedParticipantAccounts,
   toggleArchiveRecordStatus,
   updateArchiveRecord,
+  upsertSessionProgress,
 } from '../services/firebaseArchive';
 import {
   ActivityLogEventType,
@@ -70,6 +72,7 @@ import {
   PreSimulationAnswer,
   QuestArchiveRecord,
   QuestionnaireAnswer,
+  RoomId,
   SessionProgressRecord,
   SimulationStage,
 } from '../types';
@@ -125,7 +128,64 @@ const EVENT_TYPE_META: Record<
     badgeClass:
       'bg-emerald-50 text-emerald-800 border-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-200 dark:border-emerald-400/35',
   },
+  post_save_failed: {
+    label: 'Survey Done · Save Failed',
+    shortLabel: 'Save Failed',
+    badgeClass:
+      'bg-rose-50 text-rose-800 border-rose-200 dark:bg-rose-500/15 dark:text-rose-200 dark:border-rose-400/35',
+  },
 };
+
+const ALL_ROOM_IDS: RoomId[] = ['classroom', 'library', 'canteen', 'principal'];
+
+function flattenProgressPostAnswers(progress: SessionProgressRecord): QuestionnaireAnswer[] {
+  const orderedRooms: RoomId[] = [];
+  for (const r of progress.roomOrder ?? []) {
+    if (ALL_ROOM_IDS.includes(r) && !orderedRooms.includes(r)) {
+      orderedRooms.push(r);
+    }
+  }
+  for (const r of ALL_ROOM_IDS) {
+    if (!orderedRooms.includes(r)) {
+      orderedRooms.push(r);
+    }
+  }
+
+  const seen = new Set<string>();
+  const flattened: QuestionnaireAnswer[] = [];
+  for (const roomId of orderedRooms) {
+    const items = progress.answeredByRoom?.[roomId] ?? [];
+    for (const item of items) {
+      if (item?.questionId && !seen.has(item.questionId)) {
+        seen.add(item.questionId);
+        flattened.push(item);
+      }
+    }
+  }
+  return flattened.slice(0, 20);
+}
+
+function buildSurveyFromProgressRatings(ratings: Record<string, LikertScore>): {
+  responses: Part4SurveyAnswer[];
+  ratedCount: number;
+} {
+  let ratedCount = 0;
+  const responses: Part4SurveyAnswer[] = PART4_SURVEY_QUESTIONS.map((sq) => {
+    const raw = Number(ratings?.[sq.id]);
+    const valid = Number.isFinite(raw) && raw >= 1 && raw <= 5;
+    if (valid) ratedCount += 1;
+    const rating: LikertScore = valid ? (Math.round(raw) as LikertScore) : 3;
+    return {
+      questionId: sq.id,
+      itemNumber: sq.itemNumber,
+      sectionId: sq.sectionId,
+      sectionTitle: sq.sectionTitle,
+      rating,
+      ratingLabel: LIKERT_LABELS[rating],
+    };
+  });
+  return { responses, ratedCount };
+}
 
 function formatDuration(ms: number): string {
   const totalSec = Math.floor(ms / 1000);
@@ -201,6 +261,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [switchingStage, setSwitchingStage] = useState(false);
   const [stageError, setStageError] = useState<string | null>(null);
   const [savingSectionLocks, setSavingSectionLocks] = useState(false);
+  const [recoveringCheckpointKey, setRecoveringCheckpointKey] = useState<string | null>(null);
+  const [checkpointRecoverError, setCheckpointRecoverError] = useState<string | null>(null);
+  const pendingRestoreRecordIdRef = useRef<string | null>(null);
 
   // Editable form state
   const [draftName, setDraftName] = useState('');
@@ -402,8 +465,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setDraftSurveyResponses(selectedRecord.surveyResponses?.map((s) => ({ ...s })) ?? []);
     setResponseViewTab(selectedRecord.answers.length > 0 ? 'post' : 'pre');
     setEditError(null);
-    setRestoringPostSim(false);
-    setRestoreError(null);
+    if (
+      pendingRestoreRecordIdRef.current === selectedRecord.id &&
+      selectedRecord.stageStatus !== 'completed'
+    ) {
+      pendingRestoreRecordIdRef.current = null;
+      setRestoreAnswers(buildRestorePostAnswers(100));
+      setRestoreSurvey(buildRestoreSurveyResponses(3));
+      setRestoreNotes(
+        selectedRecord.adminNotes.trim() ||
+          'Restored by Admin from lost post-simulation score record.'
+      );
+      setRestoreError(null);
+      setRestoringPostSim(true);
+    } else {
+      pendingRestoreRecordIdRef.current = null;
+      setRestoringPostSim(false);
+      setRestoreError(null);
+    }
   }, [selectedRecord]);
 
   const activeRecords = useMemo(
@@ -426,8 +505,55 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     return { bySubId, byAccountKey };
   }, [records]);
 
+  const sessionProgressByAccountKey = useMemo(() => {
+    const map = new Map<string, SessionProgressRecord>();
+    for (const item of sessionProgressList) {
+      if (item.accountKey) {
+        map.set(item.accountKey, item);
+      }
+    }
+    return map;
+  }, [sessionProgressList]);
+
+  const unsavedCompletedCheckpoints = useMemo(() => {
+    const finishedLogKeys = new Set<string>();
+    for (const log of activityLogs) {
+      if (log.eventType === 'completed_post_survey' || log.eventType === 'post_save_failed') {
+        if (log.accountKey) finishedLogKeys.add(log.accountKey);
+        if (log.submissionId) finishedLogKeys.add(log.submissionId);
+      }
+    }
+
+    return sessionProgressList
+      .filter((item) => {
+        const existingArchive =
+          (item.submissionId ? recordsByKeyOrId.bySubId.get(item.submissionId) : undefined) ??
+          recordsByKeyOrId.byAccountKey.get(item.accountKey);
+        if (existingArchive?.stageStatus === 'completed') return false;
+
+        const flatPost = flattenProgressPostAnswers(item);
+        if (flatPost.length !== 20) return false;
+
+        const ratedCount = Object.keys(item.part4Ratings ?? {}).length;
+        const hasFinishedSignal =
+          item.stage === 'completed' ||
+          ratedCount >= 20 ||
+          finishedLogKeys.has(item.accountKey) ||
+          (item.submissionId ? finishedLogKeys.has(item.submissionId) : false);
+
+        return hasFinishedSignal;
+      })
+      .sort((a, b) => b.updatedAtMs - a.updatedAtMs);
+  }, [activityLogs, recordsByKeyOrId.byAccountKey, recordsByKeyOrId.bySubId, sessionProgressList]);
+
+  const unsavedCompletedKeySet = useMemo(
+    () => new Set(unsavedCompletedCheckpoints.map((item) => item.accountKey)),
+    [unsavedCompletedCheckpoints]
+  );
+
   const inProgressSessions = useMemo(() => {
     return sessionProgressList.filter((item) => {
+      if (unsavedCompletedKeySet.has(item.accountKey)) return false;
       if (item.stage === 'completed' || item.stage === 'pre_completed') return false;
       const existingArchive =
         (item.submissionId ? recordsByKeyOrId.bySubId.get(item.submissionId) : undefined) ??
@@ -438,7 +564,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       }
       return true;
     });
-  }, [recordsByKeyOrId.byAccountKey, recordsByKeyOrId.bySubId, sessionProgressList]);
+  }, [recordsByKeyOrId.byAccountKey, recordsByKeyOrId.bySubId, sessionProgressList, unsavedCompletedKeySet]);
 
   const filteredLogs = useMemo(() => {
     const q = logSearchQuery.trim().toLowerCase();
@@ -765,15 +891,138 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     );
   };
 
-  const handleJumpToParticipantRecord = (recordId: string) => {
+  const handleJumpToParticipantRecord = (recordId: string, openRestore = false) => {
+    pendingRestoreRecordIdRef.current = openRestore ? recordId : null;
     setSearchQuery('');
     setStatusFilter('all');
     setStageFilter('all');
     setSectionFilter('all');
     setSelectedId(recordId);
     setEditing(false);
-    setRestoringPostSim(false);
     setActiveTab('participants');
+    if (openRestore && selectedRecord?.id === recordId && selectedRecord.stageStatus !== 'completed') {
+      pendingRestoreRecordIdRef.current = null;
+      setRestoreAnswers(buildRestorePostAnswers(100));
+      setRestoreSurvey(buildRestoreSurveyResponses(3));
+      setRestoreNotes(
+        selectedRecord.adminNotes.trim() ||
+          'Restored by Admin from lost post-simulation score record.'
+      );
+      setRestoreError(null);
+      setRestoringPostSim(true);
+    } else if (!openRestore) {
+      setRestoringPostSim(false);
+    }
+  };
+
+  const handleRecoverCheckpointToArchive = async (progress: SessionProgressRecord) => {
+    if (!authUser?.email || recoveringCheckpointKey) return;
+    const postAnswers = flattenProgressPostAnswers(progress);
+    if (postAnswers.length !== 20) {
+      setCheckpointRecoverError(
+        `${progress.demographics.name || 'Participant'} only has ${postAnswers.length}/20 Post-Sim answers saved in checkpoint.`
+      );
+      return;
+    }
+
+    setRecoveringCheckpointKey(progress.accountKey);
+    setCheckpointRecoverError(null);
+    try {
+      const matchedArchive =
+        (progress.submissionId
+          ? recordsByKeyOrId.bySubId.get(progress.submissionId)
+          : undefined) ?? recordsByKeyOrId.byAccountKey.get(progress.accountKey);
+
+      const cleanCode =
+        (matchedArchive?.participant ||
+          progress.participant ||
+          progress.accountKey.slice(4, 12).toUpperCase())
+          .replace(/[^A-Z0-9]/g, '')
+          .slice(0, 12) || 'RECOVER1';
+      const resolvedSubId =
+        matchedArchive?.id || progress.submissionId || `${cleanCode}_${Date.now()}`;
+
+      const { responses: surveyResponses, ratedCount } = buildSurveyFromProgressRatings(
+        progress.part4Ratings
+      );
+      const postScore = calculatePostScorePercent(postAnswers);
+      const targetRecord: QuestArchiveRecord = matchedArchive ?? {
+        id: resolvedSubId,
+        accountKey: progress.accountKey,
+        stageStatus: 'pre_completed',
+        participant: cleanCode,
+        demographics: progress.demographics,
+        character: progress.character,
+        durationMs: progress.elapsedMs,
+        preDurationMs: 0,
+        surveyDurationMs: progress.part4ElapsedMs,
+        totalAnswered: 0,
+        roomOrder: progress.roomOrder,
+        preAnswers: [],
+        answers: [],
+        surveyResponses: [],
+        moveTimeMs: progress.moveTimeMs,
+        events: [],
+        samples: [],
+        archiveStatus: 'active',
+        adminNotes: '',
+        editedBy: '',
+        createdAtMs: progress.createdAtMs || Date.now(),
+        updatedAtMs: Date.now(),
+      };
+
+      const adminNotes = [
+        targetRecord.adminNotes.trim(),
+        `Recovered by Admin from Cloud Checkpoint (Post ${postScore}%, ${ratedCount}/20 Survey ratings recorded${
+          ratedCount < 20 ? '; missing items defaulted to 3' : ''
+        }).`,
+      ]
+        .filter(Boolean)
+        .join(' · ')
+        .slice(0, 1000);
+
+      await adminRestorePostSimulationForRecord(
+        targetRecord,
+        {
+          answers: postAnswers,
+          surveyResponses,
+          adminNotes,
+        },
+        authUser.email
+      );
+
+      const finalRatings: Record<string, LikertScore> = {};
+      for (const s of surveyResponses) {
+        finalRatings[s.questionId] = s.rating;
+      }
+
+      await upsertSessionProgress({
+        accountKey: progress.accountKey,
+        stage: 'completed',
+        participant: cleanCode,
+        submissionId: resolvedSubId,
+        demographics: progress.demographics,
+        character: progress.character,
+        answeredByRoom: progress.answeredByRoom,
+        roomOrder: progress.roomOrder,
+        elapsedMs: progress.elapsedMs,
+        moveTimeMs: progress.moveTimeMs,
+        part4Ratings: finalRatings,
+        part4SectionIndex: 3,
+        part4ElapsedMs: progress.part4ElapsedMs,
+      });
+
+      setSaveFeedback(
+        `Recovered Post-Sim (${postScore}%) & Part IV Survey (${ratedCount}/20 rated) into Archive for ${progress.demographics.name}.`
+      );
+      window.setTimeout(() => setSaveFeedback(null), 3600);
+    } catch (err) {
+      setCheckpointRecoverError(
+        err instanceof Error ? err.message : 'Failed to recover session checkpoint to Archive.'
+      );
+    } finally {
+      setRecoveringCheckpointKey(null);
+    }
   };
 
   const navItems: Array<{
@@ -781,7 +1030,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     label: string;
     icon: React.ComponentType<{ className?: string }>;
     badge?: string;
-    badgeTone?: 'amber' | 'neutral';
+    badgeTone?: 'amber' | 'rose' | 'neutral';
   }> = [
     {
       id: 'overview',
@@ -799,8 +1048,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       id: 'logs',
       label: 'Log History',
       icon: Activity,
-      badge: inProgressSessions.length > 0 ? `${inProgressSessions.length} active` : String(activityLogs.length),
-      badgeTone: inProgressSessions.length > 0 ? 'amber' : 'neutral',
+      badge:
+        unsavedCompletedCheckpoints.length > 0
+          ? `${unsavedCompletedCheckpoints.length} unsaved`
+          : inProgressSessions.length > 0
+            ? `${inProgressSessions.length} active`
+            : String(activityLogs.length),
+      badgeTone:
+        unsavedCompletedCheckpoints.length > 0
+          ? 'rose'
+          : inProgressSessions.length > 0
+            ? 'amber'
+            : 'neutral',
     },
     {
       id: 'exports',
@@ -990,9 +1249,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         className={`font-mono-tabular rounded-md px-1.5 py-0.5 text-[10.5px] font-bold shrink-0 ${
                           active
                             ? 'bg-white/20 text-white'
-                            : item.badgeTone === 'amber'
-                              ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200'
-                              : 'bg-slate-100 text-slate-700 dark:bg-[#162856] dark:text-slate-300'
+                            : item.badgeTone === 'rose'
+                              ? 'bg-rose-100 text-rose-800 dark:bg-rose-500/25 dark:text-rose-200'
+                              : item.badgeTone === 'amber'
+                                ? 'bg-amber-100 text-amber-800 dark:bg-amber-500/20 dark:text-amber-200'
+                                : 'bg-slate-100 text-slate-700 dark:bg-[#162856] dark:text-slate-300'
                         }`}
                       >
                         {item.badge}
@@ -1022,6 +1283,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   {inProgressSessions.length}
                 </span>
               </div>
+              {unsavedCompletedCheckpoints.length > 0 && (
+                <div className="flex items-center justify-between text-rose-700 dark:text-rose-300">
+                  <span>Unsaved Completed</span>
+                  <span className="font-mono-tabular font-bold">
+                    {unsavedCompletedCheckpoints.length}
+                  </span>
+                </div>
+              )}
             </div>
           </nav>
 
@@ -1100,6 +1369,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </span>
                     </button>
                   </div>
+
+                  {unsavedCompletedCheckpoints.length > 0 && (
+                    <div className="rounded-2xl border border-rose-200 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/35 p-4 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-start gap-2.5 min-w-0">
+                        <AlertTriangle className="w-5 h-5 text-rose-600 dark:text-rose-300 shrink-0 mt-0.5" />
+                        <div>
+                          <p className="text-xs font-bold text-rose-900 dark:text-rose-100">
+                            {unsavedCompletedCheckpoints.length} Finished Session
+                            {unsavedCompletedCheckpoints.length === 1 ? '' : 's'} Waiting in Cloud Checkpoint (Not Yet Saved in Archive)
+                          </p>
+                          <p className="text-[11.5px] text-rose-700 dark:text-rose-200 mt-0.5">
+                            Their 20 Post-Simulation answers and Survey ratings are preserved in Cloud Progress and ready for 1-click recovery.
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab('logs')}
+                        className="rounded-xl bg-rose-600 hover:bg-rose-700 px-3.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap shrink-0"
+                      >
+                        Review &amp; Recover Now
+                      </button>
+                    </div>
+                  )}
 
                   {/* Active Simulation Mode Control */}
                   <div className="rounded-2xl bg-white dark:bg-[#0D1B3E] border border-slate-200 dark:border-[#2A4078] p-5 flex flex-wrap items-center justify-between gap-4">
@@ -1265,6 +1558,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <div className="divide-y divide-slate-100 dark:divide-[#1E3368] border border-slate-200 dark:border-[#2A4078] rounded-xl overflow-hidden">
                         {activityLogs.slice(0, 6).map((log) => {
                           const meta = EVENT_TYPE_META[log.eventType];
+                          const matchedArchive =
+                            (log.submissionId
+                              ? recordsByKeyOrId.bySubId.get(log.submissionId)
+                              : undefined) ??
+                            (log.accountKey
+                              ? recordsByKeyOrId.byAccountKey.get(log.accountKey)
+                              : undefined);
+                          const needsArchiveSave =
+                            (log.eventType === 'completed_post_survey' ||
+                              log.eventType === 'post_save_failed') &&
+                            matchedArchive?.stageStatus !== 'completed';
                           return (
                             <div
                               key={log.id}
@@ -1276,6 +1580,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 >
                                   {meta.shortLabel}
                                 </span>
+                                {needsArchiveSave && (
+                                  <span className="inline-flex items-center rounded-md border border-rose-200 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/15 px-1.5 py-0.5 text-[10px] font-bold text-rose-700 dark:text-rose-200 whitespace-nowrap">
+                                    Unsaved in Archive
+                                  </span>
+                                )}
                                 <span className="font-semibold text-slate-900 dark:text-white truncate">
                                   {log.name}
                                 </span>
@@ -2430,6 +2739,109 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {activeTab === 'logs' && (
               <div className="flex-1 min-h-0 overflow-y-auto studio-scroll p-4 sm:p-6">
                 <div className="max-w-5xl mx-auto space-y-5">
+                  {/* Unsaved Completed Sessions Ready for 1-Click Checkpoint Recovery */}
+                  {unsavedCompletedCheckpoints.length > 0 && (
+                    <div className="rounded-2xl bg-rose-50/70 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-500/40 p-5 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <div className="flex items-center gap-2">
+                            <AlertTriangle className="w-4 h-4 text-rose-600 dark:text-rose-300 shrink-0" />
+                            <h3 className="text-sm font-bold text-rose-950 dark:text-rose-100">
+                              Unsaved Completed Sessions Ready to Recover ({unsavedCompletedCheckpoints.length})
+                            </h3>
+                          </div>
+                          <p className="text-xs text-rose-800/85 dark:text-rose-200/85 mt-0.5">
+                            Participants below have all 20 Post-Simulation answers preserved in Cloud Progress, but their Archive record has not yet reached Pre + Post Completed. Click Recover to Archive to commit their exact responses immediately.
+                          </p>
+                        </div>
+                      </div>
+
+                      {checkpointRecoverError && (
+                        <div className="rounded-xl border border-rose-300 dark:border-rose-500/50 bg-white/90 dark:bg-rose-950/60 px-3.5 py-2 text-xs font-medium text-rose-700 dark:text-rose-200">
+                          {checkpointRecoverError}
+                        </div>
+                      )}
+
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        {unsavedCompletedCheckpoints.map((item) => {
+                          const postAnswers = flattenProgressPostAnswers(item);
+                          const postScore = calculatePostScorePercent(postAnswers);
+                          const { responses: previewSurvey, ratedCount } =
+                            buildSurveyFromProgressRatings(item.part4Ratings);
+                          const surveyMean = calculatePart4Mean(previewSurvey) ?? 3;
+                          const matchedArchive =
+                            (item.submissionId
+                              ? recordsByKeyOrId.bySubId.get(item.submissionId)
+                              : undefined) ?? recordsByKeyOrId.byAccountKey.get(item.accountKey);
+                          const isBusy = recoveringCheckpointKey === item.accountKey;
+
+                          return (
+                            <div
+                              key={item.accountKey}
+                              className="rounded-xl bg-white dark:bg-[#0D1B3E] border border-rose-200 dark:border-rose-500/35 p-3.5 space-y-2.5"
+                            >
+                              <div className="flex items-start justify-between gap-2">
+                                <div className="min-w-0">
+                                  <div className="flex items-center gap-2">
+                                    <span className="text-xs font-bold text-slate-950 dark:text-white truncate">
+                                      {item.demographics.name || 'Unnamed'}
+                                    </span>
+                                    {item.participant && (
+                                      <span className="font-mono-tabular text-[11px] font-bold text-[#6D28D9] dark:text-violet-300">
+                                        {item.participant}
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="text-[11px] text-slate-600 dark:text-slate-300 mt-0.5">
+                                    {item.demographics.section} · Post{' '}
+                                    <span className="font-mono-tabular font-bold text-slate-900 dark:text-white">
+                                      {postScore}%
+                                    </span>{' '}
+                                    (20/20) · Survey {ratedCount}/20 rated ({surveyMean.toFixed(2)}/5)
+                                  </p>
+                                  <p className="text-[10.5px] text-rose-700 dark:text-rose-300 mt-0.5">
+                                    {matchedArchive
+                                      ? `Archive currently shows Pre Only (${matchedArchive.id})`
+                                      : 'Missing from Archive table'}
+                                  </p>
+                                </div>
+                                <span className="font-mono-tabular text-[10.5px] text-slate-500 dark:text-slate-400 shrink-0">
+                                  {formatLogTimestamp(item.updatedAtMs)}
+                                </span>
+                              </div>
+
+                              <div className="flex flex-wrap items-center justify-end gap-2">
+                                {matchedArchive && (
+                                  <button
+                                    type="button"
+                                    onClick={() => handleJumpToParticipantRecord(matchedArchive.id)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-2.5 py-1.5 text-[11px] font-semibold text-slate-700 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#1E346E]"
+                                  >
+                                    <span>Inspect Pre</span>
+                                    <ExternalLink className="w-3 h-3" />
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  disabled={Boolean(recoveringCheckpointKey)}
+                                  onClick={() => void handleRecoverCheckpointToArchive(item)}
+                                  className="inline-flex items-center gap-1.5 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 px-3 py-1.5 text-[11px] font-semibold text-white transition-colors"
+                                >
+                                  {isBusy ? (
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                  ) : (
+                                    <ArchiveRestore className="w-3.5 h-3.5" />
+                                  )}
+                                  <span>{isBusy ? 'Recovering…' : 'Recover to Archive'}</span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
                   {/* System 1 Live Monitor: Participants Currently Answering Q1-Q20 / Survey */}
                   <div className="rounded-2xl bg-white dark:bg-[#0D1B3E] border border-slate-200 dark:border-[#2A4078] p-5 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
@@ -2552,6 +2964,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <option value="entered_post">Entered Post-Sim</option>
                           <option value="entered_survey">Entered Survey</option>
                           <option value="completed_post_survey">Completed Survey + Post-Sim</option>
+                          <option value="post_save_failed">Survey Done · Save Failed</option>
                         </select>
                       </div>
                     </div>
@@ -2594,11 +3007,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 (log.accountKey
                                   ? recordsByKeyOrId.byAccountKey.get(log.accountKey)
                                   : undefined);
+                              const checkpoint = log.accountKey
+                                ? sessionProgressByAccountKey.get(log.accountKey)
+                                : undefined;
+                              const checkpointHas20Post = checkpoint
+                                ? flattenProgressPostAnswers(checkpoint).length === 20
+                                : false;
+                              const needsArchiveSave =
+                                (log.eventType === 'completed_post_survey' ||
+                                  log.eventType === 'post_save_failed') &&
+                                matchedArchive?.stageStatus !== 'completed';
 
                               return (
                                 <tr
                                   key={log.id}
-                                  className="hover:bg-slate-50/80 dark:hover:bg-[#13234E] transition-colors"
+                                  className={`transition-colors ${
+                                    needsArchiveSave
+                                      ? 'bg-rose-50/45 dark:bg-rose-950/20 hover:bg-rose-50/80 dark:hover:bg-rose-950/35'
+                                      : 'hover:bg-slate-50/80 dark:hover:bg-[#13234E]'
+                                  }`}
                                 >
                                   <td className="px-3.5 py-2.5 font-mono-tabular text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
                                     {formatLogTimestamp(log.createdAtMs)}
@@ -2634,22 +3061,60 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                           : ''}
                                       </div>
                                     )}
+                                    {needsArchiveSave && (
+                                      <div className="text-[11px] font-semibold text-rose-700 dark:text-rose-300 mt-0.5">
+                                        {matchedArchive
+                                          ? 'Archive still Pre-Sim Only — Post-Sim not saved yet'
+                                          : 'Not saved in Archive yet'}
+                                      </div>
+                                    )}
                                   </td>
                                   <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
-                                    {matchedArchive ? (
-                                      <button
-                                        type="button"
-                                        onClick={() => handleJumpToParticipantRecord(matchedArchive.id)}
-                                        className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#1E346E]"
-                                      >
-                                        <span>Inspect</span>
-                                        <ExternalLink className="w-3 h-3" />
-                                      </button>
-                                    ) : (
-                                      <span className="text-[11px] text-slate-400 dark:text-slate-500">
-                                        Log Only
-                                      </span>
-                                    )}
+                                    <div className="inline-flex items-center justify-end gap-1.5">
+                                      {needsArchiveSave && checkpoint && checkpointHas20Post && (
+                                        <button
+                                          type="button"
+                                          disabled={Boolean(recoveringCheckpointKey)}
+                                          onClick={() => void handleRecoverCheckpointToArchive(checkpoint)}
+                                          className="inline-flex items-center gap-1 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 px-2.5 py-1 text-[11px] font-semibold text-white"
+                                        >
+                                          {recoveringCheckpointKey === checkpoint.accountKey ? (
+                                            <Loader2 className="w-3 h-3 animate-spin" />
+                                          ) : (
+                                            <ArchiveRestore className="w-3 h-3" />
+                                          )}
+                                          <span>Recover to DB</span>
+                                        </button>
+                                      )}
+                                      {needsArchiveSave &&
+                                        (!checkpoint || !checkpointHas20Post) &&
+                                        matchedArchive && (
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleJumpToParticipantRecord(matchedArchive.id, true)
+                                            }
+                                            className="inline-flex items-center gap-1 rounded-lg bg-amber-600 hover:bg-amber-700 px-2.5 py-1 text-[11px] font-semibold text-white"
+                                          >
+                                            <ArchiveRestore className="w-3 h-3" />
+                                            <span>Restore Score</span>
+                                          </button>
+                                        )}
+                                      {matchedArchive ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleJumpToParticipantRecord(matchedArchive.id)}
+                                          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-2.5 py-1 text-[11px] font-semibold text-slate-700 dark:text-slate-100 hover:bg-slate-50 dark:hover:bg-[#1E346E]"
+                                        >
+                                          <span>Inspect</span>
+                                          <ExternalLink className="w-3 h-3" />
+                                        </button>
+                                      ) : !needsArchiveSave ? (
+                                        <span className="text-[11px] text-slate-400 dark:text-slate-500">
+                                          Log Only
+                                        </span>
+                                      ) : null}
+                                    </div>
                                   </td>
                                 </tr>
                               );

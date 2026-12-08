@@ -318,7 +318,8 @@ export type ActivityLogEventType =
   | 'completed_pre'
   | 'entered_post'
   | 'entered_survey'
-  | 'completed_post_survey';
+  | 'completed_post_survey'
+  | 'post_save_failed';
 
 export interface ActivityLogRecord {
   id: string;

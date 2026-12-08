@@ -303,7 +303,8 @@ service cloud.firestore {
           'completed_pre',
           'entered_post',
           'entered_survey',
-          'completed_post_survey'
+          'completed_post_survey',
+          'post_save_failed'
         ]
         && isValidAccountKey(data.accountKey)
         && data.participant is string
@@ -387,16 +388,30 @@ service cloud.firestore {
             && incoming().demographics.name == existing().demographics.name
             && incoming().demographics.age == existing().demographics.age
             && incoming().demographics.gender == existing().demographics.gender
-            && (!('genderOther' in existing().demographics)
+            && (!('genderOther' in existing().demographics) || !(existing().demographics.genderOther is string)
               ? (!('genderOther' in incoming().demographics) || incoming().demographics.genderOther == '')
-              : ('genderOther' in incoming().demographics && incoming().demographics.genderOther == existing().demographics.genderOther))
+              : (existing().demographics.gender == 'other' && existing().demographics.genderOther.size() < 1
+                ? ('genderOther' in incoming().demographics && incoming().demographics.genderOther is string && incoming().demographics.genderOther.size() >= 1)
+                : ('genderOther' in incoming().demographics && incoming().demographics.genderOther == existing().demographics.genderOther)))
             && incoming().demographics.section == existing().demographics.section
             && incoming().demographics.consented == existing().demographics.consented
-            && incoming().demographics.consentTimestamp == existing().demographics.consentTimestamp
+            && (!('consentTimestamp' in existing().demographics)
+              || !(existing().demographics.consentTimestamp is string)
+              || existing().demographics.consentTimestamp.size() < 10
+              || existing().demographics.consentTimestamp.size() > 40
+              ? true
+              : incoming().demographics.consentTimestamp == existing().demographics.consentTimestamp)
             && incoming().preScorePercent == existing().preScorePercent
             && incoming().preAnsweredCount == existing().preAnsweredCount
-            && incoming().preDurationMs == existing().preDurationMs
-            && incoming().createdAt == existing().createdAt
+            && (!('preDurationMs' in existing())
+              || !(existing().preDurationMs is number)
+              || existing().preDurationMs < 0
+              || existing().preDurationMs > 7200000
+              ? true
+              : incoming().preDurationMs == existing().preDurationMs)
+            && (!('createdAt' in existing()) || !(existing().createdAt is timestamp)
+              ? incoming().createdAt == request.time
+              : incoming().createdAt == existing().createdAt)
             && existing().postCompleted == false
             && incoming().postCompleted == true
             && (!('archiveStatus' in existing())
@@ -463,65 +478,68 @@ service cloud.firestore {
 
       allow update: if isValidId(submissionId)
         && (
+          // Stage 2: Atomic Post-Simulation + Part IV Survey completion update (evaluated first so unauthenticated participants do not trigger isAdmin() path lookups; safely supports older Pre-Sim docs)
+          (
+            incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'accountKey',
+              'stageStatus',
+              'character',
+              'durationMs',
+              'surveyDurationMs',
+              'totalAnswered',
+              'roomOrder',
+              'answers',
+              'surveyResponses',
+              'moveTimeMs',
+              'events',
+              'samples',
+              'updatedAt'
+            ])
+            && incoming().participant == existing().participant
+            && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+            && incoming().demographics.name == existing().demographics.name
+            && incoming().demographics.age == existing().demographics.age
+            && incoming().demographics.gender == existing().demographics.gender
+            && (!('genderOther' in existing().demographics)
+              ? (!('genderOther' in incoming().demographics) || incoming().demographics.genderOther == '')
+              : ('genderOther' in incoming().demographics && incoming().demographics.genderOther == existing().demographics.genderOther))
+            && incoming().demographics.section == existing().demographics.section
+            && incoming().demographics.consented == existing().demographics.consented
+            && (!('consentTimestamp' in existing().demographics) || incoming().demographics.consentTimestamp == existing().demographics.consentTimestamp)
+            && (
+              (('stageStatus' in existing()) && existing().stageStatus == 'pre_completed')
+              || (
+                !('stageStatus' in existing())
+                && ('totalAnswered' in existing()) && existing().totalAnswered == 0
+                && ('answers' in existing()) && existing().answers is list && existing().answers.size() == 0
+              )
+            )
+            && ('stageStatus' in incoming())
+            && incoming().stageStatus == 'completed'
+            && (!('accountKey' in existing())
+              ? (('accountKey' in incoming()) && isValidAccountKey(incoming().accountKey))
+              : (('accountKey' in incoming()) && isValidAccountKey(incoming().accountKey) && incoming().accountKey == existing().accountKey))
+            && (incoming().character == 'female' || incoming().character == 'male')
+            && incoming().durationMs is number && incoming().durationMs >= 0 && incoming().durationMs <= 7200000
+            && incoming().surveyDurationMs is number && incoming().surveyDurationMs >= 0 && incoming().surveyDurationMs <= 7200000
+            && incoming().totalAnswered == 20
+            && incoming().answers is list && incoming().answers.size() == 20 && incoming().answers[0] is map
+            && incoming().surveyResponses is list && incoming().surveyResponses.size() == 20 && incoming().surveyResponses[0] is map
+            && incoming().roomOrder is list && incoming().roomOrder.size() >= 1 && incoming().roomOrder.size() <= 4 && incoming().roomOrder[0] is string
+            && incoming().moveTimeMs is number && incoming().moveTimeMs >= 0 && incoming().moveTimeMs <= 7200000
+            && incoming().events is list && incoming().events.size() <= 500 && (incoming().events.size() == 0 || incoming().events[0] is map)
+            && incoming().samples is list && incoming().samples.size() <= 1500 && (incoming().samples.size() == 0 || incoming().samples[0] is map)
+            && (!('archiveStatus' in existing()) || existing().archiveStatus == 'active')
+            && exists(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey))
+            && get(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey)).data.submissionId == submissionId
+            && get(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey)).data.postCompleted == false
+          )
+          ||
           (
             isValidSubmissionPayload(incoming())
             && incoming().updatedAt == request.time
             && (
-              // Stage 2: Atomic Post-Simulation + Part IV Survey completion update (evaluated first so unauthenticated participants do not trigger isAdmin() path lookups)
-              (
-                incoming().participant == existing().participant
-                && incoming().createdAt == existing().createdAt
-                && incoming().demographics.name == existing().demographics.name
-                && incoming().demographics.age == existing().demographics.age
-                && incoming().demographics.gender == existing().demographics.gender
-                && (!('genderOther' in existing().demographics)
-                  ? (!('genderOther' in incoming().demographics) || incoming().demographics.genderOther == '')
-                  : ('genderOther' in incoming().demographics && incoming().demographics.genderOther == existing().demographics.genderOther))
-                && incoming().demographics.section == existing().demographics.section
-                && incoming().demographics.consented == existing().demographics.consented
-                && incoming().demographics.consentTimestamp == existing().demographics.consentTimestamp
-                && (
-                  (('stageStatus' in existing()) && existing().stageStatus == 'pre_completed')
-                  || (
-                    !('stageStatus' in existing())
-                    && ('totalAnswered' in existing()) && existing().totalAnswered == 0
-                    && ('answers' in existing()) && existing().answers is list && existing().answers.size() == 0
-                  )
-                )
-                && ('stageStatus' in incoming())
-                && incoming().stageStatus == 'completed'
-                && (!('accountKey' in existing())
-                  ? (('accountKey' in incoming()) && isValidAccountKey(incoming().accountKey))
-                  : (('accountKey' in incoming()) && incoming().accountKey == existing().accountKey))
-                && (!('preDurationMs' in existing())
-                  ? !('preDurationMs' in incoming())
-                  : ('preDurationMs' in incoming() && incoming().preDurationMs == existing().preDurationMs))
-                && (!('preAnswers' in existing())
-                  ? !('preAnswers' in incoming())
-                  : ('preAnswers' in incoming() && incoming().preAnswers.size() == existing().preAnswers.size()))
-                && (!('distance' in existing())
-                  ? !('distance' in incoming())
-                  : ('distance' in incoming() && incoming().distance == existing().distance))
-                && incoming().totalAnswered == 20
-                && incoming().answers.size() == 20
-                && ('surveyDurationMs' in incoming())
-                && ('surveyResponses' in incoming())
-                && incoming().surveyResponses.size() == 20
-                && incoming().roomOrder.size() >= 1
-                && (!('archiveStatus' in existing())
-                  ? (!('archiveStatus' in incoming()) || incoming().archiveStatus == 'active')
-                  : (existing().archiveStatus == 'active' && ('archiveStatus' in incoming()) && incoming().archiveStatus == existing().archiveStatus))
-                && (!('adminNotes' in existing())
-                  ? (!('adminNotes' in incoming()) || incoming().adminNotes == '')
-                  : ('adminNotes' in incoming() && incoming().adminNotes == existing().adminNotes))
-                && (!('editedBy' in existing())
-                  ? (!('editedBy' in incoming()) || incoming().editedBy == '')
-                  : ('editedBy' in incoming() && incoming().editedBy == existing().editedBy))
-                && exists(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey))
-                && get(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey)).data.submissionId == submissionId
-                && get(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey)).data.postCompleted == false
-              )
-              ||
               // Admin-only recovery completion update for queued Post-Sim + Survey submissions
               (
                 isAdmin()

@@ -773,20 +773,6 @@ export default function App() {
   }, [demographics, ensurePreSessionIdentity, selectedAvatar]);
 
   const persistPreSimulation = useCallback(async (payload: PreSimulationResult): Promise<boolean> => {
-    upsertCachedAccount({
-      accountKey: payload.accountKey,
-      participant: payload.participant,
-      submissionId: payload.submissionId,
-      demographics: payload.demographics,
-      character: payload.character,
-      preScorePercent: payload.preScorePercent,
-      preAnsweredCount: payload.preAnswers.length,
-      preDurationMs: payload.preDurationMs,
-      postCompleted: false,
-      createdAtMs: Date.now(),
-      updatedAtMs: Date.now(),
-    });
-
     archiveConfirmedRef.current = false;
     setArchiveConfirmed(false);
     setArchiveState('saving');
@@ -802,6 +788,43 @@ export default function App() {
 
     try {
       await withArchiveTimeout(savePreSimulationAccount(payload), ARCHIVE_TIMEOUT_MS);
+      upsertCachedAccount({
+        accountKey: payload.accountKey,
+        participant: payload.participant,
+        submissionId: payload.submissionId,
+        demographics: payload.demographics,
+        character: payload.character,
+        preScorePercent: payload.preScorePercent,
+        preAnsweredCount: payload.preAnswers.length,
+        preDurationMs: payload.preDurationMs,
+        postCompleted: false,
+        createdAtMs: Date.now(),
+        updatedAtMs: Date.now(),
+      });
+      void upsertSessionProgress({
+        accountKey: payload.accountKey,
+        stage: 'pre_completed',
+        participant: payload.participant,
+        submissionId: payload.submissionId,
+        demographics: payload.demographics,
+        character: payload.character,
+        answeredByRoom: emptyRoomAnswers(),
+        roomOrder: [],
+        elapsedMs: payload.preDurationMs,
+        moveTimeMs: 0,
+      });
+      void recordActivityLog({
+        eventType: 'completed_pre',
+        accountKey: payload.accountKey,
+        participant: payload.participant,
+        name: payload.demographics.name,
+        section: payload.demographics.section,
+        stage: 'pre',
+        answeredCount: payload.preAnswers.length,
+        scorePercent: payload.preScorePercent,
+        submissionId: payload.submissionId,
+        detail: `Completed Pre-Simulation (${payload.preScorePercent}%, ${payload.preAnswers.length}/20 items)`,
+      });
       archiveConfirmedRef.current = true;
       setArchiveConfirmed(true);
       setArchiveState('saved');
@@ -865,7 +888,7 @@ export default function App() {
 
       void upsertSessionProgress({
         accountKey,
-        stage: 'pre_completed',
+        stage: 'pre',
         participant: participantCode,
         submissionId,
         demographics: cleanDemo,
@@ -874,19 +897,6 @@ export default function App() {
         roomOrder: lastSnap?.roomOrder ?? [],
         elapsedMs: durationMs,
         moveTimeMs: lastSnap?.moveTimeMs ?? 0,
-      });
-
-      void recordActivityLog({
-        eventType: 'completed_pre',
-        accountKey,
-        participant: participantCode,
-        name: cleanDemo.name,
-        section: cleanDemo.section,
-        stage: 'pre',
-        answeredCount: answers.length,
-        scorePercent: preScorePercent,
-        submissionId,
-        detail: `Completed Pre-Simulation (${preScorePercent}%, ${answers.length}/20 items)`,
       });
 
       setPreResult(nextPreResult);
@@ -973,16 +983,47 @@ export default function App() {
       setArchiveState('saving');
       setArchiveError(null);
 
+      const postScore = calculatePostScorePercent(questResult.answers);
+      const surveyResponses = questResult.surveyResponses ?? [];
+      const surveyMean = calculatePart4Mean(surveyResponses) ?? 0;
+      const finalRatings: Record<string, LikertScore> = {};
+      for (const s of surveyResponses) {
+        finalRatings[s.questionId] = s.rating;
+      }
+
       if (typeof navigator !== 'undefined' && !navigator.onLine) {
+        const offlineMsg = 'Device is offline. Reconnect and tap Retry Save to Database.';
         setArchiveState('error');
-        setArchiveError('Device is offline. Reconnect and tap Retry Save to Database.');
+        setArchiveError(offlineMsg);
         return false;
       }
 
       void wakeFirestoreNetwork();
 
+      const tryCommit = async (quiet: boolean) => {
+        await withArchiveTimeout(
+          savePostSimulationForAccount(questResult, account, { quiet }),
+          ARCHIVE_TIMEOUT_MS
+        );
+      };
+
       try {
-        await withArchiveTimeout(savePostSimulationForAccount(questResult, account), ARCHIVE_TIMEOUT_MS);
+        try {
+          await tryCommit(true);
+        } catch (firstErr) {
+          const firstMsg = formatArchiveError(firstErr).toLowerCase();
+          const isHardBlock =
+            firstMsg.includes('archived') ||
+            firstMsg.includes('already marked post-completed') ||
+            firstMsg.includes('not found');
+          if (isHardBlock || (typeof navigator !== 'undefined' && !navigator.onLine)) {
+            throw firstErr;
+          }
+          await new Promise<void>((resolve) => window.setTimeout(resolve, 1600));
+          void wakeFirestoreNetwork();
+          await tryCommit(false);
+        }
+
         upsertCachedAccount({
           ...account,
           character: questResult.character,
@@ -993,6 +1034,36 @@ export default function App() {
         setArchiveConfirmed(true);
         setArchiveState('saved');
         setArchiveError(null);
+
+        void upsertSessionProgress({
+          accountKey: account.accountKey,
+          stage: 'completed',
+          participant: account.participant,
+          submissionId: account.submissionId,
+          demographics: account.demographics,
+          character: questResult.character,
+          answeredByRoom: groupAnswersByRoom(questResult.answers),
+          roomOrder: questResult.roomOrder,
+          elapsedMs: questResult.durationMs,
+          moveTimeMs: questResult.moveTimeMs,
+          part4Ratings: finalRatings,
+          part4SectionIndex: 3,
+          part4ElapsedMs: questResult.surveyDurationMs ?? 0,
+        });
+
+        void recordActivityLog({
+          eventType: 'completed_post_survey',
+          accountKey: account.accountKey,
+          participant: account.participant,
+          name: account.demographics.name,
+          section: account.demographics.section,
+          stage: 'post',
+          answeredCount: 20,
+          scorePercent: postScore,
+          surveyMean,
+          submissionId: account.submissionId,
+          detail: `Saved Post-Sim (${postScore}%) & Part IV Survey (Mean ${surveyMean.toFixed(2)}/5) to Database`,
+        });
         return true;
       } catch (err) {
         const msg =
@@ -1001,6 +1072,37 @@ export default function App() {
             : formatArchiveError(err);
         setArchiveState('error');
         setArchiveError(msg);
+
+        // Preserve all 20 Post-Sim + 20 Survey responses in Cloud Progress at 'survey' stage so participant & admin can recover seamlessly
+        void upsertSessionProgress({
+          accountKey: account.accountKey,
+          stage: 'survey',
+          participant: account.participant,
+          submissionId: account.submissionId,
+          demographics: account.demographics,
+          character: questResult.character,
+          answeredByRoom: groupAnswersByRoom(questResult.answers),
+          roomOrder: questResult.roomOrder,
+          elapsedMs: questResult.durationMs,
+          moveTimeMs: questResult.moveTimeMs,
+          part4Ratings: finalRatings,
+          part4SectionIndex: 3,
+          part4ElapsedMs: questResult.surveyDurationMs ?? 0,
+        });
+
+        void recordActivityLog({
+          eventType: 'post_save_failed',
+          accountKey: account.accountKey,
+          participant: account.participant,
+          name: account.demographics.name,
+          section: account.demographics.section,
+          stage: 'post',
+          answeredCount: 20,
+          scorePercent: postScore,
+          surveyMean,
+          submissionId: account.submissionId,
+          detail: `Finished Survey (Mean ${surveyMean.toFixed(2)}/5 · Post ${postScore}%) — Archive Save Failed: ${msg}`.slice(0, 240),
+        });
         return false;
       }
     },
@@ -1086,30 +1188,16 @@ export default function App() {
       setResult(finalResult);
       setPhase('complete');
 
-      const postScore = calculatePostScorePercent(finalResult.answers);
-      const surveyMean = calculatePart4Mean(surveyResponses) ?? 0;
       const finalRatings: Record<string, LikertScore> = {};
       for (const s of surveyResponses) {
         finalRatings[s.questionId] = s.rating;
       }
 
       if (account) {
-        void recordActivityLog({
-          eventType: 'completed_post_survey',
-          accountKey: account.accountKey,
-          participant: account.participant,
-          name: account.demographics.name,
-          section: account.demographics.section,
-          stage: 'post',
-          answeredCount: 20,
-          scorePercent: postScore,
-          surveyMean,
-          submissionId: account.submissionId,
-          detail: `Finished Part IV Survey (Mean ${surveyMean.toFixed(2)}/5) · Post-Sim ${postScore}%`,
-        });
+        // Keep stage at 'survey' with full 20 Post + 20 Survey ratings until savePostSimulationForAccount confirms committed
         void upsertSessionProgress({
           accountKey: account.accountKey,
-          stage: 'completed',
+          stage: 'survey',
           participant: account.participant,
           submissionId: account.submissionId,
           demographics: account.demographics,
@@ -1451,6 +1539,15 @@ export default function App() {
     []
   );
 
+  useEffect(() => {
+    if (!isOnline || archiveState !== 'error') return;
+    if (phase === 'complete' && result && activeAccount) {
+      void persistPostResult(result, activeAccount);
+    } else if (phase === 'pre_complete' && preResult) {
+      void persistPreSimulation(preResult);
+    }
+  }, [activeAccount, archiveState, isOnline, persistPostResult, persistPreSimulation, phase, preResult, result]);
+
   const handlePickupSfx = useCallback(() => {
     soundEngine.playSfx('pickup');
   }, []);
@@ -1781,8 +1878,26 @@ export default function App() {
             archiveState={archiveState}
             archiveError={archiveError}
             onRetryArchive={() => {
-              if (result && activeAccount) {
-                void persistPostResult(result, activeAccount);
+              if (!result) return;
+              const fallbackAccount: ParticipantAccount | null =
+                activeAccount ??
+                (result.accountKey && result.submissionId
+                  ? {
+                      accountKey: result.accountKey,
+                      participant: result.participant,
+                      submissionId: result.submissionId,
+                      demographics: result.demographics,
+                      character: result.character,
+                      preScorePercent:
+                        result.preScorePercentOverride ??
+                        calculatePreScorePercent(result.preAnswers),
+                      preAnsweredCount: result.preAnsweredCountOverride ?? 20,
+                      preDurationMs: result.preDurationMs,
+                      postCompleted: false,
+                    }
+                  : null);
+              if (fallbackAccount) {
+                void persistPostResult(result, fallbackAccount);
               }
             }}
             onRestart={resetToLanding}

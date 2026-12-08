@@ -71,16 +71,34 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
     <div className="fixed inset-0 z-20 flex items-center justify-center px-3 pb-3 pt-16 sm:p-5 pointer-events-none">
       <div className="pointer-events-auto studio-sheet studio-scroll animate-deck-reveal w-full max-w-2xl max-h-[calc(100dvh-4.75rem)] sm:max-h-[calc(100dvh-2.5rem)] overflow-y-auto rounded-[24px] p-5 sm:p-6 lg:p-7 text-slate-900 dark:text-slate-100">
         <div className="text-center mb-5">
-          <p className="text-xs font-semibold text-emerald-700 dark:text-emerald-300 mb-1">
-            {surveyResponses.length > 0
-              ? 'Pre-Simulation (20), Post-Simulation (20) & Survey (20) Completed'
-              : 'Pre-Simulation (20) & Post-Simulation (20) Completed'}
+          <p
+            className={`text-xs font-semibold mb-1 ${
+              archiveState === 'saved'
+                ? 'text-emerald-700 dark:text-emerald-300'
+                : archiveState === 'error'
+                  ? 'text-rose-700 dark:text-rose-300'
+                  : 'text-[#6D28D9] dark:text-violet-300'
+            }`}
+          >
+            {archiveState === 'saved'
+              ? surveyResponses.length > 0
+                ? 'Pre-Simulation (20), Post-Simulation (20) & Survey (20) Saved'
+                : 'Pre-Simulation (20) & Post-Simulation (20) Saved'
+              : archiveState === 'error'
+                ? 'Save Incomplete — Keep This Screen Open & Tap Retry Below'
+                : 'Saving Your Post-Simulation & Survey to Database…'}
           </p>
           <h2 className="font-display text-2xl sm:text-[28px] font-bold tracking-tight text-slate-950 dark:text-white">
-            Simulation Complete
+            {archiveState === 'saved'
+              ? 'Simulation Complete'
+              : archiveState === 'error'
+                ? 'Save Action Needed'
+                : 'Finalizing Record…'}
           </h2>
           <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-300 mt-1">
-            Share the participant code below with your researcher or instructor.
+            {archiveState === 'saved'
+              ? 'Your answers are saved. Share the participant code below with your researcher or instructor.'
+              : 'Do not close this page until "Archived to Researcher Database" appears below.'}
           </p>
 
           <div className="mt-4 inline-block rounded-2xl bg-[#F6F7FB] dark:bg-[#162856] border border-transparent dark:border-[#2A4078] px-7 py-3">
@@ -96,7 +114,7 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
             {archiveState === 'saving' && (
               <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#6D28D9] dark:text-violet-300">
                 <CloudUpload className="w-4 h-4 animate-pulse shrink-0" />
-                <span>Archiving session record…</span>
+                <span>Saving session to database… please wait</span>
               </span>
             )}
             {archiveState === 'saved' && (
@@ -106,7 +124,7 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
               </span>
             )}
             {archiveState === 'error' && (
-              <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-transparent dark:border-rose-500/30 px-3 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-200">
+              <div className="inline-flex flex-wrap items-center justify-center gap-2 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-500/40 px-3 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-200">
                 <span>Could not save to database{archiveError ? ` (${archiveError})` : ''}.</span>
                 <button
                   type="button"
@@ -412,7 +430,7 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
         {archiveState === 'error' && (
           <div className="mb-3 rounded-2xl border border-amber-300 dark:border-amber-500/40 bg-amber-50/90 dark:bg-amber-950/45 px-4 py-3 text-xs text-amber-950 dark:text-amber-100 space-y-2">
             <p className="font-semibold">
-              Archive save did not finish yet — tap Retry Save to Database while online. Your session was still recorded in Admin Log History.
+              Your answers are NOT in the Archive yet — tap Retry Save to Database while online. (All 20 Post-Sim + 20 Survey items remain backed up in Cloud Progress so you can also re-enter your name later or ask an Admin to recover them.)
             </p>
             {confirmUnsavedExit && (
               <div className="flex flex-wrap items-center gap-2 pt-1">
@@ -436,7 +454,7 @@ export const CompletionSummary: React.FC<CompletionSummaryProps> = ({
                   }}
                   className="inline-flex items-center gap-1.5 rounded-xl border border-amber-400 dark:border-amber-500/50 bg-white dark:bg-[#162856] px-3 py-1.5 text-xs font-semibold text-amber-950 dark:text-amber-100 hover:bg-amber-100/70 disabled:opacity-60 transition-colors"
                 >
-                  <span>{exiting ? 'Returning…' : 'Confirm Start New Session'}</span>
+                  <span>{exiting ? 'Returning…' : 'Leave & Resume Later'}</span>
                 </button>
               </div>
             )}
