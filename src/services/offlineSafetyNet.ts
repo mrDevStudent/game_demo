@@ -120,6 +120,12 @@ export function clearRecoverySnapshot(): void {
 export function hasResumableProgress(snapshot: SessionRecoverySnapshot | null): boolean {
   if (!snapshot) return false;
   if (snapshot.phase === 'landing') return false;
+  if (
+    (snapshot.phase === 'pre_complete' || snapshot.phase === 'complete') &&
+    snapshot.archiveConfirmed === true
+  ) {
+    return false;
+  }
   return Boolean(snapshot.demographics || snapshot.activeAccount || snapshot.preResult || snapshot.result);
 }
 

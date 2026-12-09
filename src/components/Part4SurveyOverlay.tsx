@@ -40,6 +40,8 @@ export const Part4SurveyOverlay: React.FC<Part4SurveyOverlayProps> = ({
     () => initialRatings ?? {}
   );
   const [validationError, setValidationError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const startedAtRef = useRef<number>(performance.now() - Math.max(0, initialElapsedMs));
   const scrollContainerRef = useRef<HTMLDivElement>(null);
 
@@ -114,6 +116,7 @@ export const Part4SurveyOverlay: React.FC<Part4SurveyOverlayProps> = ({
 
   const handleSubmitSurvey = (e: React.FormEvent) => {
     e.preventDefault();
+    if (submittingRef.current) return;
     const missing = PART4_SURVEY_QUESTIONS.filter((q) => ratings[q.id] === undefined);
     if (missing.length > 0) {
       const firstMissing = missing[0];
@@ -131,6 +134,8 @@ export const Part4SurveyOverlay: React.FC<Part4SurveyOverlayProps> = ({
       return;
     }
 
+    submittingRef.current = true;
+    setSubmitting(true);
     soundEngine.playSfx('click');
     const durationMs = Math.max(0, Math.round(performance.now() - startedAtRef.current));
     const responses: Part4SurveyAnswer[] = PART4_SURVEY_QUESTIONS.map((q) => {
@@ -356,9 +361,10 @@ export const Part4SurveyOverlay: React.FC<Part4SurveyOverlayProps> = ({
               ) : (
                 <button
                   type="submit"
-                  className="tactile-tile min-h-[44px] inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-600 border-b-[3px] border-emerald-800 px-5 py-2.5 text-xs sm:text-sm font-semibold text-white hover:bg-emerald-700 whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-2"
+                  disabled={submitting}
+                  className="tactile-tile min-h-[44px] inline-flex items-center justify-center gap-2 rounded-2xl bg-emerald-600 border-b-[3px] border-emerald-800 px-5 py-2.5 text-xs sm:text-sm font-semibold text-white hover:bg-emerald-700 disabled:opacity-60 disabled:cursor-not-allowed whitespace-nowrap focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-600 focus-visible:ring-offset-2"
                 >
-                  <span>Submit Survey &amp; Finish</span>
+                  <span>{submitting ? 'Submitting Survey…' : 'Submit Survey & Finish'}</span>
                   <ArrowRight className="w-4 h-4 shrink-0" />
                 </button>
               )}

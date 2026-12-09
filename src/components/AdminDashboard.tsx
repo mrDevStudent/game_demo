@@ -2872,9 +2872,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                         {inProgressSessions.map((item) => {
                           const isSurvey = item.stage === 'survey';
+                          const flatAnsweredCount = flattenProgressPostAnswers(item).length || item.answeredCount;
                           const doneCount = isSurvey
                             ? Object.keys(item.part4Ratings ?? {}).length
-                            : item.answeredCount;
+                            : flatAnsweredCount;
                           const leftCount = Math.max(0, 20 - doneCount);
                           const stageTitle =
                             item.stage === 'pre'
@@ -3013,10 +3014,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               const checkpointHas20Post = checkpoint
                                 ? flattenProgressPostAnswers(checkpoint).length === 20
                                 : false;
-                              const needsArchiveSave =
+                              const checkpointRatedCount = checkpoint
+                                ? Object.keys(checkpoint.part4Ratings ?? {}).length
+                                : 0;
+                              const needsPostArchiveSave =
                                 (log.eventType === 'completed_post_survey' ||
                                   log.eventType === 'post_save_failed') &&
                                 matchedArchive?.stageStatus !== 'completed';
+                              const needsPreArchiveSave =
+                                log.eventType === 'completed_pre' && !matchedArchive;
+                              const isSurveyInProgress =
+                                log.eventType === 'entered_survey' &&
+                                matchedArchive?.stageStatus !== 'completed' &&
+                                checkpointHas20Post;
+                              const needsArchiveSave =
+                                needsPostArchiveSave || needsPreArchiveSave;
 
                               return (
                                 <tr
@@ -3061,32 +3073,52 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                           : ''}
                                       </div>
                                     )}
-                                    {needsArchiveSave && (
+                                    {needsPostArchiveSave && (
                                       <div className="text-[11px] font-semibold text-rose-700 dark:text-rose-300 mt-0.5">
                                         {matchedArchive
                                           ? 'Archive still Pre-Sim Only — Post-Sim not saved yet'
                                           : 'Not saved in Archive yet'}
                                       </div>
                                     )}
+                                    {needsPreArchiveSave && (
+                                      <div className="text-[11px] font-semibold text-rose-700 dark:text-rose-300 mt-0.5">
+                                        Pre-Sim record missing from Archive
+                                      </div>
+                                    )}
+                                    {isSurveyInProgress && (
+                                      <div className="text-[11px] font-semibold text-amber-700 dark:text-amber-300 mt-0.5">
+                                        Post 20/20 · Survey {checkpointRatedCount}/20 rated (Not Submitted)
+                                      </div>
+                                    )}
                                   </td>
                                   <td className="px-3.5 py-2.5 text-right whitespace-nowrap">
                                     <div className="inline-flex items-center justify-end gap-1.5">
-                                      {needsArchiveSave && checkpoint && checkpointHas20Post && (
-                                        <button
-                                          type="button"
-                                          disabled={Boolean(recoveringCheckpointKey)}
-                                          onClick={() => void handleRecoverCheckpointToArchive(checkpoint)}
-                                          className="inline-flex items-center gap-1 rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 px-2.5 py-1 text-[11px] font-semibold text-white"
-                                        >
-                                          {recoveringCheckpointKey === checkpoint.accountKey ? (
-                                            <Loader2 className="w-3 h-3 animate-spin" />
-                                          ) : (
-                                            <ArchiveRestore className="w-3 h-3" />
-                                          )}
-                                          <span>Recover to DB</span>
-                                        </button>
-                                      )}
-                                      {needsArchiveSave &&
+                                      {(needsPostArchiveSave || isSurveyInProgress) &&
+                                        checkpoint &&
+                                        checkpointHas20Post && (
+                                          <button
+                                            type="button"
+                                            disabled={Boolean(recoveringCheckpointKey)}
+                                            onClick={() => void handleRecoverCheckpointToArchive(checkpoint)}
+                                            className={`inline-flex items-center gap-1 rounded-lg disabled:opacity-60 px-2.5 py-1 text-[11px] font-semibold text-white ${
+                                              needsPostArchiveSave
+                                                ? 'bg-[#6D28D9] hover:bg-[#5B21B6]'
+                                                : 'bg-amber-600 hover:bg-amber-700'
+                                            }`}
+                                          >
+                                            {recoveringCheckpointKey === checkpoint.accountKey ? (
+                                              <Loader2 className="w-3 h-3 animate-spin" />
+                                            ) : (
+                                              <ArchiveRestore className="w-3 h-3" />
+                                            )}
+                                            <span>
+                                              {needsPostArchiveSave
+                                                ? 'Recover to DB'
+                                                : `Recover (${checkpointRatedCount}/20)`}
+                                            </span>
+                                          </button>
+                                        )}
+                                      {needsPostArchiveSave &&
                                         (!checkpoint || !checkpointHas20Post) &&
                                         matchedArchive && (
                                           <button
@@ -3099,6 +3131,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                             <ArchiveRestore className="w-3 h-3" />
                                             <span>Restore Score</span>
                                           </button>
+                                        )}
+                                      {needsArchiveSave &&
+                                        (!checkpoint || !checkpointHas20Post) &&
+                                        !matchedArchive && (
+                                          <span className="inline-flex items-center rounded-md border border-rose-200 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/50 px-2 py-0.5 text-[10.5px] font-semibold text-rose-700 dark:text-rose-200">
+                                            Missing from Archive
+                                          </span>
                                         )}
                                       {matchedArchive ? (
                                         <button

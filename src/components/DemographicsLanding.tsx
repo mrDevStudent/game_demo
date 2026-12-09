@@ -222,6 +222,16 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
     activeEl?.scrollIntoView({ block: 'nearest' });
   }, [dropdownOpen, highlightedIndex]);
 
+  const countFlattenedAnswers = (progress: SessionProgressRecord): number => {
+    const seen = new Set<string>();
+    for (const roomId of ['classroom', 'library', 'canteen', 'principal'] as const) {
+      for (const ans of progress.answeredByRoom?.[roomId] ?? []) {
+        if (ans?.questionId) seen.add(ans.questionId);
+      }
+    }
+    return seen.size;
+  };
+
   const fetchPostProgress = useCallback(
     async (account: ParticipantAccount) => {
       if (!onLookupSessionProgress || account.postCompleted) {
@@ -231,10 +241,11 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
       setCheckingPostProgress(true);
       try {
         const progress = await onLookupSessionProgress(account.accountKey);
+        const flatCount = progress ? countFlattenedAnswers(progress) : 0;
         if (
           progress &&
-          (progress.stage === 'survey' ||
-            (progress.stage === 'post' && progress.answeredCount > 0 && progress.answeredCount < 20))
+          ((progress.stage === 'survey' && flatCount >= 20) ||
+            (progress.stage === 'post' && flatCount > 0))
         ) {
           setFoundPostProgress(progress);
         } else {
@@ -305,8 +316,7 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
         if (
           existingProgress &&
           existingProgress.stage === 'pre' &&
-          existingProgress.answeredCount > 0 &&
-          existingProgress.answeredCount < 20
+          (existingProgress.answeredCount > 0 || countFlattenedAnswers(existingProgress) > 0)
         ) {
           onResumeInProgressPre(existingProgress);
           return;
@@ -1042,21 +1052,28 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                         <span>Checking saved progress…</span>
                       </div>
                     )}
-                    {!checkingPostProgress && foundPostProgress?.stage === 'survey' && (
-                      <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/45 border border-emerald-200 dark:border-emerald-500/30 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-100">
-                        <span className="font-semibold">Post-Simulation (20/20) Completed · </span>
-                        Part IV Survey in progress ({Object.keys(foundPostProgress.part4Ratings).length}/20 rated ·{' '}
-                        {Math.max(0, 20 - Object.keys(foundPostProgress.part4Ratings).length)} left).
-                      </div>
-                    )}
+                    {!checkingPostProgress &&
+                      foundPostProgress &&
+                      (foundPostProgress.stage === 'survey' ||
+                        (foundPostProgress.stage === 'post' &&
+                          countFlattenedAnswers(foundPostProgress) >= 20)) && (
+                        <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/45 border border-emerald-200 dark:border-emerald-500/30 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-100">
+                          <span className="font-semibold">Post-Simulation (20/20) Completed · </span>
+                          Part IV Survey in progress (
+                          {Object.keys(foundPostProgress.part4Ratings ?? {}).length}/20 rated ·{' '}
+                          {Math.max(0, 20 - Object.keys(foundPostProgress.part4Ratings ?? {}).length)}{' '}
+                          left).
+                        </div>
+                      )}
                     {!checkingPostProgress &&
                       foundPostProgress?.stage === 'post' &&
-                      foundPostProgress.answeredCount > 0 &&
-                      foundPostProgress.answeredCount < 20 && (
+                      countFlattenedAnswers(foundPostProgress) > 0 &&
+                      countFlattenedAnswers(foundPostProgress) < 20 && (
                         <div className="rounded-xl bg-emerald-50 dark:bg-emerald-950/45 border border-emerald-200 dark:border-emerald-500/30 px-3.5 py-2.5 text-xs text-emerald-900 dark:text-emerald-100">
                           <span className="font-semibold">Post-Simulation In Progress · </span>
                           <span className="font-mono-tabular">
-                            {foundPostProgress.answeredCount}/20 answered ({20 - foundPostProgress.answeredCount} questions left)
+                            {countFlattenedAnswers(foundPostProgress)}/20 answered (
+                            {20 - countFlattenedAnswers(foundPostProgress)} questions left)
                           </span>
                         </div>
                       )}
@@ -1072,19 +1089,28 @@ export const DemographicsLanding: React.FC<DemographicsLandingProps> = ({
                           <Loader2 className="w-4 h-4 animate-spin shrink-0" />
                           <span>Loading 3D Characters…</span>
                         </>
-                      ) : foundPostProgress?.stage === 'survey' ? (
+                      ) : foundPostProgress &&
+                        (foundPostProgress.stage === 'survey' ||
+                          (foundPostProgress.stage === 'post' &&
+                            countFlattenedAnswers(foundPostProgress) >= 20)) ? (
                         <>
                           <span>
-                            Resume Part IV Survey ({Math.max(0, 20 - Object.keys(foundPostProgress.part4Ratings).length)} left)
+                            Resume Part IV Survey (
+                            {Math.max(
+                              0,
+                              20 - Object.keys(foundPostProgress.part4Ratings ?? {}).length
+                            )}{' '}
+                            left)
                           </span>
                           <ArrowRight className="w-4 h-4 shrink-0" />
                         </>
                       ) : foundPostProgress?.stage === 'post' &&
-                        foundPostProgress.answeredCount > 0 &&
-                        foundPostProgress.answeredCount < 20 ? (
+                        countFlattenedAnswers(foundPostProgress) > 0 &&
+                        countFlattenedAnswers(foundPostProgress) < 20 ? (
                         <>
                           <span>
-                            Continue Post-Simulation ({20 - foundPostProgress.answeredCount} questions left)
+                            Continue Post-Simulation ({20 - countFlattenedAnswers(foundPostProgress)}{' '}
+                            questions left)
                           </span>
                           <ArrowRight className="w-4 h-4 shrink-0" />
                         </>

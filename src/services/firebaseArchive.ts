@@ -537,31 +537,26 @@ export async function listParticipantAccounts(): Promise<ParticipantAccount[]> {
 export async function savePreSimulationAccount(
   preResult: PreSimulationResult,
   options?: { quiet?: boolean }
-): Promise<void> {
+): Promise<'created' | 'already_saved'> {
   const cleanParticipant = normalizeParticipantCodeForRule(preResult.participant);
   const accountKey = preResult.accountKey;
   const submissionId = preResult.submissionId;
   const path = `${COLLECTION_NAME}/${submissionId}`;
 
-  const gender = normalizeGender(preResult.demographics.gender);
-  const genderOther =
-    gender === 'other'
-      ? (preResult.demographics.genderOther || 'Unspecified').trim().slice(0, 60)
-      : '';
-  const demographicsPayload = {
-    name: preResult.demographics.name.trim().slice(0, 80) || 'Unnamed',
-    age: Math.min(99, Math.max(7, Math.round(preResult.demographics.age || 18))),
-    gender,
-    genderOther,
-    section: (preResult.demographics.section || 'Unspecified').trim().slice(0, 60),
-    consented: true,
-    consentTimestamp: (
-      preResult.demographics.consentTimestamp || new Date().toISOString()
-    ).slice(0, 40),
-  };
+  const demographicsPayload = buildDemographicsPayload(preResult.demographics);
   const avatar: AvatarGender = preResult.character === 'male' ? 'male' : 'female';
   const cleanPreDuration = Math.min(7200000, Math.max(0, Math.round(preResult.preDurationMs || 0)));
   const cleanPreScore = Math.min(100, Math.max(0, Math.round(preResult.preScorePercent)));
+  const cleanPreAnswers = sanitizePreAnswers(preResult.preAnswers);
+
+  if (cleanPreAnswers.length !== 20) {
+    handleFirestoreError(
+      new Error(`Incomplete Pre-Simulation: ${cleanPreAnswers.length}/20 items answered.`),
+      OperationType.WRITE,
+      path,
+      options
+    );
+  }
 
   const batch = writeBatch(db);
 
@@ -590,7 +585,7 @@ export async function savePreSimulationAccount(
     preDurationMs: cleanPreDuration,
     totalAnswered: 0,
     roomOrder: [],
-    preAnswers: preResult.preAnswers.slice(0, 20),
+    preAnswers: cleanPreAnswers,
     answers: [],
     moveTimeMs: 0,
     events: [],
@@ -604,6 +599,7 @@ export async function savePreSimulationAccount(
 
   try {
     await batch.commit();
+    return 'created';
   } catch (error) {
     let diagnostic: string | null = null;
     try {
@@ -611,11 +607,11 @@ export async function savePreSimulationAccount(
       if (existingSnap.exists()) {
         const d = existingSnap.data();
         if (d.submissionId === submissionId) {
-          return;
+          return 'already_saved';
         }
         diagnostic = `Duplicate name "${demographicsPayload.name}" already registered under code ${String(d.participant ?? '?')} (${String(d.submissionId ?? '?')}).`;
-      } else if (preResult.preAnswers.length !== 20) {
-        diagnostic = `Incomplete Pre-Simulation: ${preResult.preAnswers.length}/20 items answered.`;
+      } else if (cleanPreAnswers.length !== 20) {
+        diagnostic = `Incomplete Pre-Simulation: ${cleanPreAnswers.length}/20 items answered.`;
       }
     } catch {
       // Ignore verification lookup error and fall back to original write error
@@ -949,8 +945,8 @@ export function inspectArchiveRecordIssues(record: QuestArchiveRecord): string |
 export async function savePostSimulationForAccount(
   result: QuestResult,
   account: ParticipantAccount,
-  options?: { quiet?: boolean }
-): Promise<string> {
+  options?: { quiet?: boolean; treatAlreadyCompletedAsCommitted?: boolean }
+): Promise<{ submissionId: string; status: 'saved' | 'already_committed' }> {
   const path = `${COLLECTION_NAME}/${account.submissionId}`;
   const avatar: AvatarGender = result.character === 'male' ? 'male' : 'female';
   const safeDuration = Number.isFinite(Number(result.durationMs))
@@ -1040,7 +1036,7 @@ export async function savePostSimulationForAccount(
 
   try {
     await buildPostBatch().commit();
-    return account.submissionId;
+    return { submissionId: account.submissionId, status: 'saved' };
   } catch (error) {
     let diagnostic: string | null = null;
     let diagnosticPath = path;
@@ -1102,7 +1098,7 @@ export async function savePostSimulationForAccount(
             repairPayload.createdAt = serverTimestamp();
           }
           if (accDemo && (needsConsentFix || needsGenderOtherFix)) {
-            repairPayload.demographics = buildDemographicsPayload({
+            const repairedDemo = buildDemographicsPayload({
               name: String(accDemo.name ?? account.demographics.name),
               age: Number(accDemo.age ?? account.demographics.age),
               gender: normalizeGender(accDemo.gender ?? account.demographics.gender),
@@ -1116,10 +1112,15 @@ export async function savePostSimulationForAccount(
                   ? accDemo.consentTimestamp
                   : account.demographics.consentTimestamp,
             });
+            // Preserve existing genderOther string for non-'other' accounts so rule 395 equality matches
+            if (repairedDemo.gender !== 'other' && typeof accDemo.genderOther === 'string') {
+              repairedDemo.genderOther = accDemo.genderOther.slice(0, 60);
+            }
+            repairPayload.demographics = repairedDemo;
           }
           try {
             await buildPostBatch(repairPayload).commit();
-            return account.submissionId;
+            return { submissionId: account.submissionId, status: 'saved' };
           } catch {
             // Fall through to admin recovery check or diagnostic error
           }
@@ -1129,7 +1130,7 @@ export async function savePostSimulationForAccount(
         if (auth.currentUser && (await checkIsAdminUser(auth.currentUser)) && acc.archiveStatus !== 'archived') {
           const preSnap = await getDocFromServer(doc(db, COLLECTION_NAME, account.submissionId));
           if (preSnap.exists() && preSnap.data().stageStatus === 'completed') {
-            return account.submissionId;
+            return { submissionId: account.submissionId, status: 'already_committed' };
           }
           const preData = preSnap.exists() ? preSnap.data() : null;
           await adminRestorePostSimulationForRecord(
@@ -1164,10 +1165,17 @@ export async function savePostSimulationForAccount(
             },
             auth.currentUser.email || ''
           );
-          return account.submissionId;
+          return { submissionId: account.submissionId, status: 'saved' };
         }
 
         if (acc.postCompleted === true) {
+          if (
+            options?.treatAlreadyCompletedAsCommitted &&
+            acc.submissionId === account.submissionId &&
+            acc.archiveStatus !== 'archived'
+          ) {
+            return { submissionId: account.submissionId, status: 'already_committed' };
+          }
           diagnostic = `${account.demographics.name} (${account.participant}): Account already marked Post-Completed on server (${String(acc.submissionId ?? '?')}). Ask an Admin to verify or recover from Cloud Progress in Log History.`;
           diagnosticPath = `${ACCOUNTS_COLLECTION}/${account.accountKey}`;
         } else {
@@ -1716,7 +1724,7 @@ export function subscribeAllSessionProgress(
   const q = query(
     collection(db, SESSION_PROGRESS_COLLECTION),
     orderBy('updatedAt', 'desc'),
-    limit(400)
+    limit(1000)
   );
   return onSnapshot(
     q,
@@ -1799,7 +1807,7 @@ export function subscribeActivityLogs(
   const q = query(
     collection(db, ACTIVITY_LOGS_COLLECTION),
     orderBy('createdAt', 'desc'),
-    limit(400)
+    limit(2000)
   );
   return onSnapshot(
     q,
