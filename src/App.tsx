@@ -3,6 +3,7 @@ import {
   Camera,
   ChevronDown,
   ChevronUp,
+  LogOut,
   Maximize2,
   Minimize2,
   Moon,
@@ -23,6 +24,7 @@ import { Part4SurveyOverlay } from './components/Part4SurveyOverlay';
 import { CompletionSummary } from './components/CompletionSummary';
 import { AreaFeedbackModal } from './components/AreaFeedbackCard';
 import { AdminDashboard } from './components/AdminDashboard';
+import { AuthorizedEntryGate } from './components/AuthorizedEntryGate';
 import { SessionRecoveryOverlay } from './components/SessionRecoveryOverlay';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { AreaScoreResult, calculateSingleAreaFeedback } from './data/areaFeedback';
@@ -34,6 +36,7 @@ import {
   recordActivityLog,
   savePostSimulationForAccount,
   savePreSimulationAccount,
+  signOutAdmin,
   SimulationModeMeta,
   subscribeSimulationMode,
   upsertSessionProgress,
@@ -198,7 +201,12 @@ function withArchiveTimeout<T>(promise: Promise<T>, ms = ARCHIVE_TIMEOUT_MS): Pr
   });
 }
 
-export default function App() {
+interface CampusQuestAppProps {
+  theme: 'light' | 'dark';
+  toggleTheme: () => void;
+}
+
+function CampusQuestApp({ theme, toggleTheme }: CampusQuestAppProps) {
   const [phase, setPhase] = useState<SimPhase>('landing');
   const [activeStageMode, setActiveStageMode] = useState<SimulationStage>(
     () => loadCachedStageMode() ?? 'pre'
@@ -265,28 +273,6 @@ export default function App() {
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [followCamera, setFollowCamera] = useState(false);
   const [controlsOpen, setControlsOpen] = useState(false);
-  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
-    if (typeof window === 'undefined') return 'light';
-    try {
-      return window.localStorage.getItem('campus_quest_theme') === 'dark' ? 'dark' : 'light';
-    } catch {
-      return 'light';
-    }
-  });
-
-  useEffect(() => {
-    document.documentElement.classList.toggle('dark', theme === 'dark');
-    try {
-      window.localStorage.setItem('campus_quest_theme', theme);
-    } catch {
-      // Ignore storage errors
-    }
-  }, [theme]);
-
-  const toggleTheme = useCallback(() => {
-    soundEngine.playSfx('click');
-    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
-  }, []);
 
   const joystickRef = useRef<JoystickInput>({ active: false, x: 0, y: 0 });
   const controlsFrameRef = useRef<HTMLDivElement | null>(null);
@@ -1809,7 +1795,6 @@ export default function App() {
   const simulationInputPaused = Boolean(completedAreaFeedback || adminOpen || recoveryPrompt);
 
   return (
-    <ErrorBoundary>
       <div
         onContextMenu={(e) => e.preventDefault()}
         className="relative w-screen h-screen overflow-hidden bg-[#c2daef] dark:bg-[#07112a] select-none"
@@ -2009,6 +1994,24 @@ export default function App() {
                     Open
                   </span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    soundEngine.playSfx('click');
+                    setControlsOpen(false);
+                    void signOutAdmin();
+                  }}
+                  className="w-full h-9 px-2.5 flex items-center justify-between gap-2 rounded-xl bg-rose-50/80 dark:bg-rose-950/30 border border-rose-200/80 dark:border-rose-500/35 text-xs font-semibold text-rose-700 dark:text-rose-200 hover:bg-rose-100 dark:hover:bg-rose-950/60 transition-colors"
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <LogOut className="w-4 h-4 text-rose-600 dark:text-rose-300 shrink-0" />
+                    <span>Sign Out</span>
+                  </span>
+                  <span className="text-[11px] font-semibold text-rose-600/80 dark:text-rose-300/80">
+                    Lock
+                  </span>
+                </button>
               </div>
             </div>
           )}
@@ -2188,6 +2191,38 @@ export default function App() {
           onClose={() => setAdminOpen(false)}
         />
       </div>
+  );
+}
+
+export default function App() {
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => {
+    if (typeof window === 'undefined') return 'light';
+    try {
+      return window.localStorage.getItem('campus_quest_theme') === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  });
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      window.localStorage.setItem('campus_quest_theme', theme);
+    } catch {
+      // Ignore storage errors
+    }
+  }, [theme]);
+
+  const toggleTheme = useCallback(() => {
+    soundEngine.playSfx('click');
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  return (
+    <ErrorBoundary>
+      <AuthorizedEntryGate theme={theme} onToggleTheme={toggleTheme}>
+        <CampusQuestApp theme={theme} toggleTheme={toggleTheme} />
+      </AuthorizedEntryGate>
     </ErrorBoundary>
   );
 }

@@ -27,6 +27,22 @@ service cloud.firestore {
       return request.auth != null;
     }
 
+    function isSuperAdminEmail() {
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email.lower() in [
+          'boringassworld@gmail.com'
+        ];
+    }
+
+    function isSuperAdmin() {
+      return isSuperAdminEmail()
+        || (isSignedIn()
+          && request.auth.token.email_verified == true
+          && exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+          && get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'super_admin');
+    }
+
     function isVerifiedAdminEmail() {
       return isSignedIn()
         && request.auth.token.email_verified == true
@@ -330,9 +346,9 @@ service cloud.firestore {
       allow create, update, delete: if false;
     }
 
-    // 4. App Config (simulationMode readable by participants; writable only by verified Admin)
+    // 4. App Config (simulationMode readable & writable only by verified registered Gmail accounts)
     match /appConfig/{configId} {
-      allow get: if isValidId(configId) && configId == 'simulationMode';
+      allow get: if isValidId(configId) && configId == 'simulationMode' && isAdmin();
       allow list: if false;
       allow create, update: if isValidId(configId)
         && configId == 'simulationMode'
@@ -343,17 +359,13 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 5. Participant Accounts (direct SHA-256 key lookup + query-bounded Post-Sim directory list; atomic Pre/Post lifecycle; NO delete)
+    // 5. Participant Accounts (requires registered Gmail sign-in; atomic Pre/Post lifecycle; NO delete)
     match /participantAccounts/{accountKey} {
-      allow get: if isValidId(accountKey) && isValidAccountKey(accountKey);
-      allow list: if isVerifiedAdminEmail()
-        || (
-          request.query.limit != null
-          && request.query.limit <= 1000
-          && resource.data.preAnsweredCount == 20
-        );
+      allow get: if isValidId(accountKey) && isValidAccountKey(accountKey) && isAdmin();
+      allow list: if isVerifiedAdminEmail();
 
-      allow create: if isValidId(accountKey)
+      allow create: if isAdmin()
+        && isValidId(accountKey)
         && isValidAccountKey(accountKey)
         && isValidParticipantAccount(incoming())
         && incoming().accountKey == accountKey
@@ -367,42 +379,64 @@ service cloud.firestore {
             && existsAfter(/databases/$(database)/documents/questSubmissions/$(incoming().submissionId))
             && getAfter(/databases/$(database)/documents/questSubmissions/$(incoming().submissionId)).data.accountKey == accountKey
             && getAfter(/databases/$(database)/documents/questSubmissions/$(incoming().submissionId)).data.stageStatus == 'pre_completed'
+            && getAfter(/databases/$(database)/documents/questSubmissions/$(incoming().submissionId)).data.editedBy == ''
           )
           ||
           (
-            isAdmin()
+            (isSuperAdmin() || exists(/databases/$(database)/documents/sessionProgress/$(accountKey)))
             && existsAfter(/databases/$(database)/documents/questSubmissions/$(incoming().submissionId))
           )
         );
 
-      allow update: if isValidId(accountKey)
+      allow update: if isAdmin()
+        && isValidId(accountKey)
         && isValidAccountKey(accountKey)
         && isValidParticipantAccount(incoming())
-        && incoming().accountKey == existing().accountKey
+        && incoming().accountKey == accountKey
         && incoming().updatedAt == request.time
         && (
-          // Stage 2: Atomic Post-Simulation + Part IV Survey completion update (active accounts only; evaluated first so unauthenticated participants do not trigger isAdmin() path lookups)
+          // Admin edit, archive status sync, & queued recovery completion from Dashboard
+          // (isAdmin() short-circuits to false immediately for unauthenticated participants with 0 DB reads)
           (
-            incoming().participant == existing().participant
+            isAdmin()
+            && (
+              !('accountKey' in existing())
+              || !isValidAccountKey(existing().accountKey)
+              || incoming().accountKey == existing().accountKey
+            )
+            && (!('participant' in existing()) || !(existing().participant is string) || !existing().participant.matches('^[A-Z0-9]{6,12}$') || incoming().participant == existing().participant)
+            && (!('createdAt' in existing()) || !(existing().createdAt is timestamp) ? incoming().createdAt == request.time : incoming().createdAt == existing().createdAt)
+            && incoming().diff(existing()).addedKeys().hasOnly(['accountKey', 'demographics', 'character', 'archiveStatus', 'postCompleted', 'submissionId', 'participant', 'preScorePercent', 'preAnsweredCount', 'preDurationMs', 'createdAt', 'updatedAt'])
+            && incoming().diff(existing()).changedKeys().hasOnly(['accountKey', 'demographics', 'character', 'archiveStatus', 'postCompleted', 'submissionId', 'participant', 'preScorePercent', 'preAnsweredCount', 'preDurationMs', 'createdAt', 'updatedAt'])
+            && (!('submissionId' in existing()) || incoming().submissionId == existing().submissionId || incoming().postCompleted == true)
+          )
+          ||
+          // Stage 2: Atomic Post-Simulation + Part IV Survey completion update (active accounts only)
+          (
+            ('accountKey' in existing())
+            && incoming().accountKey == existing().accountKey
+            && ('participant' in existing()) && incoming().participant == existing().participant
+            && ('submissionId' in existing()) && existing().submissionId is string && isValidId(existing().submissionId)
             && incoming().submissionId == existing().submissionId
-            && incoming().demographics.name == existing().demographics.name
-            && incoming().demographics.age == existing().demographics.age
-            && incoming().demographics.gender == existing().demographics.gender
+            && ('demographics' in existing()) && existing().demographics is map
+            && ('name' in existing().demographics) && incoming().demographics.name == existing().demographics.name
+            && ('age' in existing().demographics) && incoming().demographics.age == existing().demographics.age
+            && ('gender' in existing().demographics) && incoming().demographics.gender == existing().demographics.gender
             && (!('genderOther' in existing().demographics) || !(existing().demographics.genderOther is string)
               ? (!('genderOther' in incoming().demographics) || incoming().demographics.genderOther == '')
               : (existing().demographics.gender == 'other' && existing().demographics.genderOther.size() < 1
                 ? ('genderOther' in incoming().demographics && incoming().demographics.genderOther is string && incoming().demographics.genderOther.size() >= 1)
                 : ('genderOther' in incoming().demographics && incoming().demographics.genderOther == existing().demographics.genderOther)))
-            && incoming().demographics.section == existing().demographics.section
-            && incoming().demographics.consented == existing().demographics.consented
+            && ('section' in existing().demographics) && incoming().demographics.section == existing().demographics.section
+            && ('consented' in existing().demographics) && incoming().demographics.consented == existing().demographics.consented
             && (!('consentTimestamp' in existing().demographics)
               || !(existing().demographics.consentTimestamp is string)
               || existing().demographics.consentTimestamp.size() < 10
               || existing().demographics.consentTimestamp.size() > 40
               ? true
               : incoming().demographics.consentTimestamp == existing().demographics.consentTimestamp)
-            && incoming().preScorePercent == existing().preScorePercent
-            && incoming().preAnsweredCount == existing().preAnsweredCount
+            && ('preScorePercent' in existing()) && incoming().preScorePercent == existing().preScorePercent
+            && ('preAnsweredCount' in existing()) && incoming().preAnsweredCount == existing().preAnsweredCount
             && (!('preDurationMs' in existing())
               || !(existing().preDurationMs is number)
               || existing().preDurationMs < 0
@@ -412,22 +446,12 @@ service cloud.firestore {
             && (!('createdAt' in existing()) || !(existing().createdAt is timestamp)
               ? incoming().createdAt == request.time
               : incoming().createdAt == existing().createdAt)
-            && existing().postCompleted == false
+            && ('postCompleted' in existing()) && existing().postCompleted == false
             && incoming().postCompleted == true
             && (!('archiveStatus' in existing())
               ? (!('archiveStatus' in incoming()) || incoming().archiveStatus == 'active')
               : (existing().archiveStatus == 'active' && ('archiveStatus' in incoming()) && incoming().archiveStatus == 'active'))
             && exists(/databases/$(database)/documents/questSubmissions/$(existing().submissionId))
-          )
-          ||
-          // Admin edit, archive status sync, & queued recovery completion from Dashboard
-          (
-            isAdmin()
-            && (!('participant' in existing()) || !(existing().participant is string) || !existing().participant.matches('^[A-Z0-9]{6,12}$') || incoming().participant == existing().participant)
-            && (!('createdAt' in existing()) || !(existing().createdAt is timestamp) ? incoming().createdAt == request.time : incoming().createdAt == existing().createdAt)
-            && incoming().diff(existing()).addedKeys().hasOnly(['demographics', 'character', 'archiveStatus', 'postCompleted', 'submissionId', 'participant', 'preScorePercent', 'preAnsweredCount', 'preDurationMs', 'createdAt', 'updatedAt'])
-            && incoming().diff(existing()).changedKeys().hasOnly(['demographics', 'character', 'archiveStatus', 'postCompleted', 'submissionId', 'participant', 'preScorePercent', 'preAnsweredCount', 'preDurationMs', 'createdAt', 'updatedAt'])
-            && (!('submissionId' in existing()) || incoming().submissionId == existing().submissionId || incoming().postCompleted == true)
           )
         );
 
@@ -439,7 +463,8 @@ service cloud.firestore {
       allow get: if isValidId(submissionId) && isAdmin();
       allow list: if isVerifiedAdminEmail();
 
-      allow create: if isValidId(submissionId)
+      allow create: if isAdmin()
+        && isValidId(submissionId)
         && isValidSubmissionPayload(incoming())
         && ('accountKey' in incoming())
         && isValidAccountKey(incoming().accountKey)
@@ -470,80 +495,27 @@ service cloud.firestore {
           )
           ||
           (
-            isAdmin()
+            (
+              isSuperAdmin()
+              || exists(/databases/$(database)/documents/sessionProgress/$(incoming().accountKey))
+              || exists(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey))
+            )
             && (incoming().stageStatus == 'pre_completed' || incoming().stageStatus == 'completed')
             && incoming().editedBy.lower() == request.auth.token.email.lower()
           )
         );
 
-      allow update: if isValidId(submissionId)
+      allow update: if isAdmin()
+        && isValidId(submissionId)
         && (
-          // Stage 2: Atomic Post-Simulation + Part IV Survey completion update (evaluated first so unauthenticated participants do not trigger isAdmin() path lookups; safely supports older Pre-Sim docs)
           (
-            incoming().updatedAt == request.time
-            && incoming().diff(existing()).affectedKeys().hasOnly([
-              'accountKey',
-              'stageStatus',
-              'character',
-              'durationMs',
-              'surveyDurationMs',
-              'totalAnswered',
-              'roomOrder',
-              'answers',
-              'surveyResponses',
-              'moveTimeMs',
-              'events',
-              'samples',
-              'updatedAt'
-            ])
-            && incoming().participant == existing().participant
-            && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
-            && incoming().demographics.name == existing().demographics.name
-            && incoming().demographics.age == existing().demographics.age
-            && incoming().demographics.gender == existing().demographics.gender
-            && (!('genderOther' in existing().demographics)
-              ? (!('genderOther' in incoming().demographics) || incoming().demographics.genderOther == '')
-              : ('genderOther' in incoming().demographics && incoming().demographics.genderOther == existing().demographics.genderOther))
-            && incoming().demographics.section == existing().demographics.section
-            && incoming().demographics.consented == existing().demographics.consented
-            && (!('consentTimestamp' in existing().demographics) || incoming().demographics.consentTimestamp == existing().demographics.consentTimestamp)
-            && (
-              (('stageStatus' in existing()) && existing().stageStatus == 'pre_completed')
-              || (
-                !('stageStatus' in existing())
-                && ('totalAnswered' in existing()) && existing().totalAnswered == 0
-                && ('answers' in existing()) && existing().answers is list && existing().answers.size() == 0
-              )
-            )
-            && ('stageStatus' in incoming())
-            && incoming().stageStatus == 'completed'
-            && (!('accountKey' in existing())
-              ? (('accountKey' in incoming()) && isValidAccountKey(incoming().accountKey))
-              : (('accountKey' in incoming()) && isValidAccountKey(incoming().accountKey) && incoming().accountKey == existing().accountKey))
-            && (incoming().character == 'female' || incoming().character == 'male')
-            && incoming().durationMs is number && incoming().durationMs >= 0 && incoming().durationMs <= 7200000
-            && incoming().surveyDurationMs is number && incoming().surveyDurationMs >= 0 && incoming().surveyDurationMs <= 7200000
-            && incoming().totalAnswered == 20
-            && incoming().answers is list && incoming().answers.size() == 20 && incoming().answers[0] is map
-            && incoming().surveyResponses is list && incoming().surveyResponses.size() == 20 && incoming().surveyResponses[0] is map
-            && incoming().roomOrder is list && incoming().roomOrder.size() >= 1 && incoming().roomOrder.size() <= 4 && incoming().roomOrder[0] is string
-            && incoming().moveTimeMs is number && incoming().moveTimeMs >= 0 && incoming().moveTimeMs <= 7200000
-            && incoming().events is list && incoming().events.size() <= 500 && (incoming().events.size() == 0 || incoming().events[0] is map)
-            && incoming().samples is list && incoming().samples.size() <= 1500 && (incoming().samples.size() == 0 || incoming().samples[0] is map)
-            && (!('archiveStatus' in existing()) || existing().archiveStatus == 'active')
-            && exists(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey))
-            && get(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey)).data.submissionId == submissionId
-            && get(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey)).data.postCompleted == false
-          )
-          ||
-          (
-            isValidSubmissionPayload(incoming())
+            isAdmin()
+            && isValidSubmissionPayload(incoming())
             && incoming().updatedAt == request.time
             && (
               // Admin-only recovery completion update for queued Post-Sim + Survey submissions
               (
-                isAdmin()
-                && (!('participant' in existing()) || !(existing().participant is string) || !existing().participant.matches('^[A-Z0-9]{6,12}$') || incoming().participant == existing().participant)
+                (!('participant' in existing()) || !(existing().participant is string) || !existing().participant.matches('^[A-Z0-9]{6,12}$') || incoming().participant == existing().participant)
                 && (!('createdAt' in existing()) || !(existing().createdAt is timestamp) ? incoming().createdAt == request.time : incoming().createdAt == existing().createdAt)
                 && (
                   !('accountKey' in existing())
@@ -605,8 +577,7 @@ service cloud.firestore {
               ||
               // Admin-only archive & correction update
               (
-                isAdmin()
-                && ('archiveStatus' in incoming())
+                ('archiveStatus' in incoming())
                 && ('adminNotes' in incoming())
                 && ('editedBy' in incoming())
                 && incoming().participant == existing().participant
@@ -649,25 +620,86 @@ service cloud.firestore {
             && incoming().editedBy.lower() == request.auth.token.email.lower()
             && incoming().updatedAt == request.time
           )
+          ||
+          // Stage 2: Atomic Post-Simulation + Part IV Survey completion update (safely supports older Pre-Sim docs)
+          (
+            incoming().updatedAt == request.time
+            && incoming().diff(existing()).affectedKeys().hasOnly([
+              'accountKey',
+              'stageStatus',
+              'character',
+              'durationMs',
+              'surveyDurationMs',
+              'totalAnswered',
+              'roomOrder',
+              'answers',
+              'surveyResponses',
+              'moveTimeMs',
+              'events',
+              'samples',
+              'updatedAt'
+            ])
+            && ('participant' in existing()) && incoming().participant == existing().participant
+            && (!('createdAt' in existing()) || incoming().createdAt == existing().createdAt)
+            && ('demographics' in existing()) && existing().demographics is map
+            && ('name' in existing().demographics) && incoming().demographics.name == existing().demographics.name
+            && ('age' in existing().demographics) && incoming().demographics.age == existing().demographics.age
+            && ('gender' in existing().demographics) && incoming().demographics.gender == existing().demographics.gender
+            && (!('genderOther' in existing().demographics)
+              ? (!('genderOther' in incoming().demographics) || incoming().demographics.genderOther == '')
+              : ('genderOther' in incoming().demographics && incoming().demographics.genderOther == existing().demographics.genderOther))
+            && ('section' in existing().demographics) && incoming().demographics.section == existing().demographics.section
+            && ('consented' in existing().demographics) && incoming().demographics.consented == existing().demographics.consented
+            && (!('consentTimestamp' in existing().demographics) || incoming().demographics.consentTimestamp == existing().demographics.consentTimestamp)
+            && (
+              (('stageStatus' in existing()) && existing().stageStatus == 'pre_completed')
+              || (
+                !('stageStatus' in existing())
+                && ('totalAnswered' in existing()) && existing().totalAnswered == 0
+                && ('answers' in existing()) && existing().answers is list && existing().answers.size() == 0
+              )
+            )
+            && ('stageStatus' in incoming())
+            && incoming().stageStatus == 'completed'
+            && (!('accountKey' in existing())
+              ? (('accountKey' in incoming()) && isValidAccountKey(incoming().accountKey))
+              : (('accountKey' in incoming()) && isValidAccountKey(incoming().accountKey) && incoming().accountKey == existing().accountKey))
+            && (incoming().character == 'female' || incoming().character == 'male')
+            && incoming().durationMs is number && incoming().durationMs >= 0 && incoming().durationMs <= 7200000
+            && incoming().surveyDurationMs is number && incoming().surveyDurationMs >= 0 && incoming().surveyDurationMs <= 7200000
+            && incoming().totalAnswered == 20
+            && incoming().answers is list && incoming().answers.size() == 20 && incoming().answers[0] is map
+            && incoming().surveyResponses is list && incoming().surveyResponses.size() == 20 && incoming().surveyResponses[0] is map
+            && incoming().roomOrder is list && incoming().roomOrder.size() >= 1 && incoming().roomOrder.size() <= 4 && incoming().roomOrder[0] is string
+            && incoming().moveTimeMs is number && incoming().moveTimeMs >= 0 && incoming().moveTimeMs <= 7200000
+            && incoming().events is list && incoming().events.size() <= 500 && (incoming().events.size() == 0 || incoming().events[0] is map)
+            && incoming().samples is list && incoming().samples.size() <= 1500 && (incoming().samples.size() == 0 || incoming().samples[0] is map)
+            && (!('archiveStatus' in existing()) || existing().archiveStatus == 'active')
+            && exists(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey))
+            && get(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey)).data.submissionId == submissionId
+            && get(/databases/$(database)/documents/participantAccounts/$(incoming().accountKey)).data.postCompleted == false
+          )
         );
 
       // Strict No-Delete Policy: not even admin can delete archive records
       allow delete: if false;
     }
 
-    // 7. Per-Question Cloud Checkpoints (direct SHA-256 key lookup & real-time Q1-Q20/Survey checkpointing; Admin list-able; NO delete)
+    // 7. Per-Question Cloud Checkpoints (requires registered Gmail sign-in; NO delete)
     match /sessionProgress/{accountKey} {
-      allow get: if isValidId(accountKey) && isValidAccountKey(accountKey);
+      allow get: if isValidId(accountKey) && isValidAccountKey(accountKey) && isAdmin();
       allow list: if isVerifiedAdminEmail();
 
-      allow create: if isValidId(accountKey)
+      allow create: if isAdmin()
+        && isValidId(accountKey)
         && isValidAccountKey(accountKey)
         && isValidSessionProgress(incoming())
         && incoming().accountKey == accountKey
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time;
 
-      allow update: if isValidId(accountKey)
+      allow update: if isAdmin()
+        && isValidId(accountKey)
         && isValidAccountKey(accountKey)
         && isValidSessionProgress(incoming())
         && incoming().accountKey == existing().accountKey
@@ -677,11 +709,12 @@ service cloud.firestore {
       allow delete: if false;
     }
 
-    // 8. Append-Only Live Activity Logs (records Pre/Post/Survey entry and completion immediately; Admin-only read; NO update or delete)
+    // 8. Append-Only Live Activity Logs (requires registered Gmail sign-in; NO update or delete)
     match /activityLogs/{logId} {
       allow get, list: if isVerifiedAdminEmail();
 
-      allow create: if isValidId(logId)
+      allow create: if isAdmin()
+        && isValidId(logId)
         && isValidActivityLog(incoming())
         && incoming().createdAt == request.time;
 

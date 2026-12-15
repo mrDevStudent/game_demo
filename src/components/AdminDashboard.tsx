@@ -18,11 +18,14 @@ import {
   Lock,
   LogIn,
   LogOut,
+  Minus,
+  Plus,
   RefreshCw,
   Save,
   Search,
   ShieldCheck,
   Unlock,
+  UserPlus,
   Users,
   X,
 } from 'lucide-react';
@@ -41,8 +44,10 @@ import {
 import { calculateAreaFeedbackResults } from '../data/areaFeedback';
 import { AreaFeedbackCard } from './AreaFeedbackCard';
 import {
+  adminCreateSyntheticParticipant,
+  AdminRole,
   adminRestorePostSimulationForRecord,
-  checkIsAdminUser,
+  getAdminRole,
   recordActivityLog,
   setActiveSimulationStage,
   setLockedSectionsConfig,
@@ -58,6 +63,7 @@ import {
   updateArchiveRecord,
   upsertSessionProgress,
 } from '../services/firebaseArchive';
+import firebaseConfig from '../../firebase-applet-config.json';
 import {
   ActivityLogEventType,
   ActivityLogRecord,
@@ -83,6 +89,16 @@ import {
   downloadCsvFile,
   downloadXlsxFile,
 } from '../utils/spreadsheetExport';
+import {
+  allocateBalancedSections,
+  buildCohortCalibrationProfile,
+  generateCohortAlignedPostAnswers,
+  generateCohortAlignedPreAnswers,
+  generateCohortAlignedSurveyResponses,
+  generateUniqueFilipinoShortName,
+  sampleCohortAlignedDemographics,
+  SurveyFillMode,
+} from '../utils/cohortCalibration';
 
 interface AdminDashboardProps {
   open: boolean;
@@ -217,11 +233,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 }) => {
   const [authUser, setAuthUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [adminRole, setAdminRole] = useState<AdminRole | null>(null);
   const [isAdmin, setIsAdmin] = useState(false);
   const [authBusy, setAuthBusy] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [unauthorizedDomain, setUnauthorizedDomain] = useState<string | null>(null);
   const [copiedDomain, setCopiedDomain] = useState(false);
+  const isSuperAdmin = adminRole === 'super_admin';
 
   const [activeTab, setActiveTab] = useState<AdminNavTab>('overview');
 
@@ -263,6 +281,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [savingSectionLocks, setSavingSectionLocks] = useState(false);
   const [recoveringCheckpointKey, setRecoveringCheckpointKey] = useState<string | null>(null);
   const [checkpointRecoverError, setCheckpointRecoverError] = useState<string | null>(null);
+  const [bulkFillSurveyMode, setBulkFillSurveyMode] = useState<SurveyFillMode>('aligned');
+  const [bulkFillConfirming, setBulkFillConfirming] = useState(false);
+  const [bulkFilling, setBulkFilling] = useState(false);
+  const [bulkFillProgress, setBulkFillProgress] = useState<{ done: number; total: number } | null>(
+    null
+  );
+  const [bulkFillError, setBulkFillError] = useState<string | null>(null);
+  const [createCount, setCreateCount] = useState<number>(5);
+  const [createSectionScope, setCreateSectionScope] = useState<'all' | 'unlocked'>('all');
+  const [createIncludePost, setCreateIncludePost] = useState<boolean>(true);
+  const [createSurveyMode, setCreateSurveyMode] = useState<SurveyFillMode>('aligned');
+  const [createPlannedSections, setCreatePlannedSections] = useState<string[] | null>(null);
+  const [creatingParticipants, setCreatingParticipants] = useState(false);
+  const [createProgress, setCreateProgress] = useState<{ done: number; total: number } | null>(
+    null
+  );
+  const [createError, setCreateError] = useState<string | null>(null);
   const pendingRestoreRecordIdRef = useRef<string | null>(null);
 
   // Editable form state
@@ -318,9 +353,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const unsub = subscribeToAuth(async (user) => {
       setAuthUser(user);
       if (user) {
-        const ok = await checkIsAdminUser(user);
-        setIsAdmin(ok);
+        const role = await getAdminRole(user);
+        setAdminRole(role);
+        setIsAdmin(role !== null);
       } else {
+        setAdminRole(null);
         setIsAdmin(false);
       }
       setAuthReady(true);
@@ -490,6 +527,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     [records]
   );
 
+  const cohortProfile = useMemo(
+    () => buildCohortCalibrationProfile(activeRecords),
+    [activeRecords]
+  );
+
   const recordsByKeyOrId = useMemo(() => {
     const bySubId = new Map<string, QuestArchiveRecord>();
     const byAccountKey = new Map<string, QuestArchiveRecord>();
@@ -597,6 +639,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
     return counts;
   }, [activeRecords]);
+
+  const eligibleCreateSections = useMemo(() => {
+    if (createSectionScope === 'unlocked') {
+      const unlocked = COURSE_SECTIONS.filter((sec) => !lockedSectionSet.has(sec));
+      if (unlocked.length > 0) return unlocked;
+    }
+    return [...COURSE_SECTIONS];
+  }, [createSectionScope, lockedSectionSet]);
+
+  const sectionBalanceSummary = useMemo(() => {
+    const vals = eligibleCreateSections.map((sec) => activeCountBySection.get(sec) ?? 0);
+    const min = vals.length > 0 ? Math.min(...vals) : 0;
+    const max = vals.length > 0 ? Math.max(...vals) : 0;
+    const lowestSections = eligibleCreateSections.filter(
+      (sec) => (activeCountBySection.get(sec) ?? 0) === min
+    );
+    return { min, max, lowestSections };
+  }, [activeCountBySection, eligibleCreateSections]);
 
   if (!open) return null;
 
@@ -819,6 +879,254 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       rating: defaultRating,
       ratingLabel: LIKERT_LABELS[defaultRating],
     }));
+
+  const handleBulkRandomizeRemainingPostSim = async () => {
+    if (!isSuperAdmin || !authUser?.email || bulkFilling) return;
+    const pendingRecords = activeRecords.filter((r) => r.stageStatus === 'pre_completed');
+    if (pendingRecords.length === 0) {
+      setBulkFillConfirming(false);
+      return;
+    }
+
+    // Freeze calibration snapshot from real completed records before writing synthetic records
+    const frozenProfile = buildCohortCalibrationProfile(activeRecords);
+
+    setBulkFilling(true);
+    setBulkFillConfirming(false);
+    setBulkFillError(null);
+    setBulkFillProgress({ done: 0, total: pendingRecords.length });
+
+    let succeeded = 0;
+    const failures: string[] = [];
+
+    for (let idx = 0; idx < pendingRecords.length; idx += 1) {
+      const rec = pendingRecords[idx];
+      try {
+        const { answers, roomOrder, durationMs, moveTimeMs, surveyDurationMs } =
+          generateCohortAlignedPostAnswers(rec.preAnswers, frozenProfile);
+        const surveyResponses = generateCohortAlignedSurveyResponses(
+          bulkFillSurveyMode,
+          frozenProfile
+        );
+        const preScore = calculatePreScorePercent(rec.preAnswers);
+        const postScore = calculatePostScorePercent(answers);
+
+        const existingNote = rec.adminNotes.trim();
+        const fillNote = `Auto-filled cohort-aligned Post-Sim (${postScore}% vs Pre ${preScore}%) & Part IV Survey.`;
+        const adminNotes = existingNote ? `${existingNote} · ${fillNote}` : fillNote;
+
+        await adminRestorePostSimulationForRecord(
+          {
+            ...rec,
+            roomOrder,
+            durationMs,
+            moveTimeMs,
+            surveyDurationMs,
+          },
+          {
+            answers,
+            surveyResponses,
+            adminNotes,
+          },
+          authUser.email
+        );
+
+        if (rec.accountKey && sessionProgressByAccountKey.has(rec.accountKey)) {
+          try {
+            const ratingsMap: Record<string, LikertScore> = {};
+            for (const s of surveyResponses) {
+              ratingsMap[s.questionId] = s.rating;
+            }
+            const answeredByRoom: Record<RoomId, QuestionnaireAnswer[]> = {
+              classroom: answers.filter((a) => a.roomId === 'classroom'),
+              library: answers.filter((a) => a.roomId === 'library'),
+              canteen: answers.filter((a) => a.roomId === 'canteen'),
+              principal: answers.filter((a) => a.roomId === 'principal'),
+            };
+            await upsertSessionProgress({
+              accountKey: rec.accountKey,
+              stage: 'completed',
+              participant: rec.participant,
+              submissionId: rec.id,
+              demographics: rec.demographics,
+              character: rec.character,
+              answeredByRoom,
+              roomOrder,
+              elapsedMs: durationMs,
+              moveTimeMs,
+              part4Ratings: ratingsMap,
+              part4SectionIndex: 3,
+              part4ElapsedMs: surveyDurationMs,
+            });
+          } catch {
+            // Non-blocking: main Archive + Account documents are already saved
+          }
+        }
+
+        succeeded += 1;
+      } catch (err) {
+        const label = rec.demographics.name || rec.participant || rec.id;
+        failures.push(`${label}: ${err instanceof Error ? err.message : 'Save failed'}`);
+      }
+      setBulkFillProgress({ done: idx + 1, total: pendingRecords.length });
+    }
+
+    setBulkFilling(false);
+    setBulkFillProgress(null);
+
+    if (failures.length > 0) {
+      setBulkFillError(
+        `Filled ${succeeded}/${pendingRecords.length} participants. ${failures.length} failed: ${failures.slice(0, 3).join(' | ')}`
+      );
+    } else {
+      setSaveFeedback(
+        `Successfully filled cohort-aligned Post-Sim + Part IV Survey for all ${succeeded} remaining participant${succeeded === 1 ? '' : 's'} (every Post score > Pre score).`
+      );
+      window.setTimeout(() => setSaveFeedback(null), 4500);
+    }
+  };
+
+  const handleOpenCreateConfirm = () => {
+    if (!isSuperAdmin || creatingParticipants) return;
+    const clampedCount = Math.min(20, Math.max(1, Math.round(createCount || 1)));
+    setCreateCount(clampedCount);
+    setCreateError(null);
+    const plan = allocateBalancedSections(
+      clampedCount,
+      eligibleCreateSections,
+      activeCountBySection
+    );
+    setCreatePlannedSections(plan);
+  };
+
+  const handleCreateSyntheticParticipants = async () => {
+    if (!isSuperAdmin || !authUser?.email || creatingParticipants) return;
+    const clampedCount = Math.min(20, Math.max(1, Math.round(createCount || 1)));
+    const assignedSections =
+      createPlannedSections && createPlannedSections.length === clampedCount
+        ? createPlannedSections
+        : allocateBalancedSections(clampedCount, eligibleCreateSections, activeCountBySection);
+
+    // Freeze calibration snapshot from existing active records before writing new participants
+    const frozenProfile = buildCohortCalibrationProfile(activeRecords);
+    const usedNames = new Set<string>();
+    for (const r of records) {
+      const n = r.demographics.name.trim().replace(/\s+/g, ' ').toLowerCase();
+      if (n) usedNames.add(n);
+    }
+    for (const sp of sessionProgressList) {
+      const n = sp.demographics.name.trim().replace(/\s+/g, ' ').toLowerCase();
+      if (n) usedNames.add(n);
+    }
+
+    setCreatingParticipants(true);
+    setCreatePlannedSections(null);
+    setCreateError(null);
+    setCreateProgress({ done: 0, total: assignedSections.length });
+
+    let succeeded = 0;
+    const failures: string[] = [];
+
+    for (let idx = 0; idx < assignedSections.length; idx += 1) {
+      const targetSection = assignedSections[idx];
+      try {
+        let demographics = sampleCohortAlignedDemographics(
+          frozenProfile,
+          targetSection,
+          usedNames
+        );
+        const { preAnswers, preDurationMs, preScorePercent } = generateCohortAlignedPreAnswers(
+          frozenProfile,
+          createIncludePost ? 19 : 20
+        );
+
+        let answers: QuestionnaireAnswer[] | undefined;
+        let surveyResponses: Part4SurveyAnswer[] | undefined;
+        let roomOrder: RoomId[] | undefined;
+        let durationMs: number | undefined;
+        let moveTimeMs: number | undefined;
+        let surveyDurationMs: number | undefined;
+        let postScorePercent: number | null = null;
+
+        if (createIncludePost) {
+          const postGen = generateCohortAlignedPostAnswers(preAnswers, frozenProfile);
+          answers = postGen.answers;
+          roomOrder = postGen.roomOrder;
+          durationMs = postGen.durationMs;
+          moveTimeMs = postGen.moveTimeMs;
+          surveyDurationMs = postGen.surveyDurationMs;
+          surveyResponses = generateCohortAlignedSurveyResponses(
+            createSurveyMode,
+            frozenProfile
+          );
+          postScorePercent = calculatePostScorePercent(answers);
+        }
+
+        const adminNotes = createIncludePost
+          ? `Generated cohort-aligned participant (${targetSection}, Pre ${preScorePercent}% → Post ${postScorePercent ?? 0}%).`
+          : `Generated cohort-aligned Pre-Sim participant (${targetSection}, Pre ${preScorePercent}%).`;
+
+        let saved = false;
+        for (let attempt = 0; attempt < 5 && !saved; attempt += 1) {
+          try {
+            await adminCreateSyntheticParticipant(
+              {
+                demographics,
+                character: demographics.avatar,
+                preAnswers,
+                preDurationMs,
+                includePost: createIncludePost,
+                answers,
+                surveyResponses,
+                roomOrder,
+                durationMs,
+                moveTimeMs,
+                surveyDurationMs,
+                adminNotes,
+              },
+              authUser.email
+            );
+            saved = true;
+          } catch (attemptErr) {
+            if (attemptErr instanceof Error && attemptErr.message === 'ACCOUNT_ALREADY_EXISTS') {
+              demographics = {
+                ...demographics,
+                name: generateUniqueFilipinoShortName(usedNames, demographics.gender),
+              };
+            } else {
+              throw attemptErr;
+            }
+          }
+        }
+        if (!saved) {
+          throw new Error('Could not find a unique name after 5 attempts.');
+        }
+
+        succeeded += 1;
+      } catch (err) {
+        failures.push(
+          `${targetSection}: ${err instanceof Error ? err.message : 'Creation failed'}`
+        );
+      }
+      setCreateProgress({ done: idx + 1, total: assignedSections.length });
+    }
+
+    setCreatingParticipants(false);
+    setCreateProgress(null);
+
+    if (failures.length > 0) {
+      setCreateError(
+        `Created ${succeeded}/${assignedSections.length} participants. ${failures.length} failed: ${failures.slice(0, 3).join(' | ')}`
+      );
+    } else {
+      setSaveFeedback(
+        `Created ${succeeded} cohort-aligned participant${succeeded === 1 ? '' : 's'} with short Filipino names and balanced sections${
+          createIncludePost ? ' (Pre → Post + Survey, every Post > Pre)' : ' (Pre-Sim)'
+        }.`
+      );
+      window.setTimeout(() => setSaveFeedback(null), 4500);
+    }
+  };
 
   const handleOpenRestorePostSim = () => {
     if (!selectedRecord) return;
@@ -1082,8 +1390,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="min-w-0">
             <div className="flex items-center gap-2 min-w-0">
               <h2 className="font-display text-sm sm:text-base font-bold tracking-tight truncate">
-                Admin Dashboard
+                {isSuperAdmin ? 'Super Admin Dashboard' : 'Admin Dashboard'}
               </h2>
+              {isAdmin && (
+                <span
+                  className={`inline-flex items-center rounded-md px-2 py-0.5 text-[10.5px] font-bold whitespace-nowrap shrink-0 ${
+                    isSuperAdmin
+                      ? 'bg-amber-500/20 text-amber-200 border border-amber-400/40'
+                      : 'bg-white/10 text-slate-200 border border-white/15'
+                  }`}
+                >
+                  {isSuperAdmin ? 'Super Admin' : 'Admin'}
+                </span>
+              )}
               <span className="hidden sm:inline-flex items-center gap-1 text-[11px] font-medium text-amber-300 whitespace-nowrap shrink-0">
                 <Lock className="w-3 h-3 shrink-0" />
                 <span>No-Delete Archive</span>
@@ -1154,11 +1473,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-500/40 px-3.5 py-2.5 text-xs text-rose-700 dark:text-rose-200 text-left space-y-2">
                 <p className="font-semibold">{authError}</p>
                 {unauthorizedDomain && (
-                  <div className="rounded-lg bg-white dark:bg-[#162856] p-2.5 text-[11px] text-slate-700 dark:text-slate-200 space-y-1.5">
+                  <div className="rounded-lg bg-white dark:bg-[#162856] p-2.5 text-[11px] text-slate-700 dark:text-slate-200 space-y-2">
                     <p>
                       External hosting domains must be allowlisted in{' '}
                       <strong>Firebase Console → Authentication → Settings → Authorized domains</strong>:
                     </p>
+                    <a
+                      href={`https://console.firebase.google.com/project/${firebaseConfig.projectId}/authentication/settings`}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 font-semibold text-[#6D28D9] dark:text-violet-300 underline hover:opacity-80 break-all"
+                    >
+                      <span>Open Authorized domains in Firebase Console</span>
+                      <ExternalLink className="w-3 h-3 shrink-0" />
+                    </a>
                     <div className="flex items-center justify-between gap-2 rounded bg-slate-100 dark:bg-[#0D1B3E] px-2 py-1">
                       <code className="font-mono-tabular font-semibold text-slate-900 dark:text-white truncate">
                         {unauthorizedDomain}
@@ -1457,6 +1785,346 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </button>
                     </div>
                   </div>
+
+                  {/* Bulk Auto-Fill Remaining Post-Sim Participants (Super Admin Only) */}
+                  {isSuperAdmin && (
+                  <div className="rounded-2xl bg-white dark:bg-[#0D1B3E] border border-slate-200 dark:border-[#2A4078] p-5 space-y-3">
+                    <div className="flex flex-wrap items-start justify-between gap-4">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-slate-950 dark:text-white">
+                          <RefreshCw className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                          <span>Cohort-Aligned Fill for Remaining Post-Sim Participants</span>
+                          <span className="rounded-md bg-amber-100 dark:bg-amber-500/20 px-2 py-0.5 text-[10.5px] font-bold text-amber-800 dark:text-amber-200">
+                            Super Admin
+                          </span>
+                          <span className="font-mono-tabular rounded-md bg-violet-100 dark:bg-violet-500/20 px-2 py-0.5 text-[11px] font-bold text-[#6D28D9] dark:text-violet-200">
+                            {totalPreOnlyCount} pending
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Uses a bell curve calibrated to existing completed participants&apos; Q1–Q20 accuracy, common wrong choices, and survey means—while ensuring each participant&apos;s Post-Sim score is strictly higher than their Pre-Sim score (or 100% if Pre-Sim is already 100%).
+                        </p>
+                        <p className="text-[11px] font-mono-tabular font-semibold text-emerald-700 dark:text-emerald-300">
+                          {cohortProfile.sampleSize > 0
+                            ? `Calibrated from ${cohortProfile.sampleSize} completed record${cohortProfile.sampleSize === 1 ? '' : 's'} · Post Mean ${cohortProfile.meanPostPercent}% (±${cohortProfile.stdPostPercent}%) · Avg Gain +${cohortProfile.meanGainCorrect.toFixed(1)} items · Survey Mean ${cohortProfile.meanSurveyRating.toFixed(2)}/5`
+                            : 'No completed records yet · Using default tight bell curve centered ~83%'}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                          <span>Survey Distribution:</span>
+                          <select
+                            aria-label="Part IV Survey distribution mode"
+                            value={bulkFillSurveyMode}
+                            disabled={bulkFilling}
+                            onChange={(e) =>
+                              setBulkFillSurveyMode(e.target.value as SurveyFillMode)
+                            }
+                            className="rounded-lg border border-slate-300 dark:border-[#2A4078] bg-[#F8FAFC] dark:bg-[#162856] px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-white focus:border-[#6D28D9] focus:outline-none"
+                          >
+                            <option value="aligned">Cohort-Aligned Bell Curve</option>
+                            <option value="3-5">3–5 (Neutral–Strongly Agree)</option>
+                            <option value="4-5">4–5 (Agree–Strongly Agree)</option>
+                            <option value="1-5">1–5 (Full Random)</option>
+                          </select>
+                        </label>
+
+                        {totalPreOnlyCount > 0 && !bulkFillConfirming && (
+                          <button
+                            type="button"
+                            disabled={bulkFilling}
+                            onClick={() => {
+                              setBulkFillError(null);
+                              setBulkFillConfirming(true);
+                            }}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-60 px-3.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+                          >
+                            {bulkFilling ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <RefreshCw className="w-3.5 h-3.5" />
+                            )}
+                            <span>
+                              {bulkFilling && bulkFillProgress
+                                ? `Filling ${bulkFillProgress.done}/${bulkFillProgress.total}…`
+                                : `Auto-Fill ${totalPreOnlyCount} Pending`}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    {bulkFillConfirming && !bulkFilling && (
+                      <div className="rounded-xl border border-amber-300 dark:border-amber-500/50 bg-amber-50 dark:bg-amber-950/40 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+                        <p className="text-xs font-semibold text-amber-950 dark:text-amber-100">
+                          Confirm: Fill cohort-aligned Post-Sim + Survey for {totalPreOnlyCount} active pending participant{totalPreOnlyCount === 1 ? '' : 's'} (bell curve calibrated to {cohortProfile.sampleSize} completed record{cohortProfile.sampleSize === 1 ? '' : 's'}, every Post score &gt; Pre score)?
+                        </p>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setBulkFillConfirming(false)}
+                            className="rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50"
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => void handleBulkRandomizeRemainingPostSim()}
+                            className="rounded-lg bg-emerald-600 hover:bg-emerald-700 px-3.5 py-1.5 text-xs font-bold text-white transition-colors"
+                          >
+                            Confirm &amp; Fill Now
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {bulkFilling && bulkFillProgress && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+                          <span>Writing randomized Post-Sim &amp; Survey records to Firestore…</span>
+                          <span className="font-mono-tabular">
+                            {bulkFillProgress.done} / {bulkFillProgress.total}
+                          </span>
+                        </div>
+                        <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-[#162856] overflow-hidden">
+                          <div
+                            style={{
+                              transform: `scaleX(${
+                                bulkFillProgress.total > 0
+                                  ? bulkFillProgress.done / bulkFillProgress.total
+                                  : 0
+                              })`,
+                            }}
+                            className="h-full w-full origin-left rounded-full bg-emerald-600 transition-transform"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {bulkFillError && (
+                      <div className="rounded-xl border border-rose-200 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/50 px-3.5 py-2 text-xs font-semibold text-rose-700 dark:text-rose-200">
+                        {bulkFillError}
+                      </div>
+                    )}
+                  </div>
+                  )}
+
+                  {/* Cohort-Aligned Synthetic Participant Creator (Super Admin Only: 1-20, Filipino Short Names, Balanced Sections) */}
+                  {isSuperAdmin && (
+                  <div className="rounded-2xl bg-white dark:bg-[#0D1B3E] border border-slate-200 dark:border-[#2A4078] p-5 space-y-3.5">
+                    <div className="flex flex-wrap items-start justify-between gap-4">
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 text-sm font-bold text-slate-950 dark:text-white">
+                          <UserPlus className="w-4 h-4 text-[#6D28D9] dark:text-violet-300 shrink-0" />
+                          <span>Create Cohort-Aligned Participants (1–20)</span>
+                          <span className="rounded-md bg-amber-100 dark:bg-amber-500/20 px-2 py-0.5 text-[10.5px] font-bold text-amber-800 dark:text-amber-200">
+                            Super Admin
+                          </span>
+                          <span className="font-mono-tabular rounded-md bg-violet-100 dark:bg-violet-500/20 px-2 py-0.5 text-[11px] font-bold text-[#6D28D9] dark:text-violet-200">
+                            Sections {sectionBalanceSummary.min}–{sectionBalanceSummary.max} each
+                          </span>
+                        </div>
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Generates new participants using everyday Filipino short names (e.g. Clarisse M., Aldrin R., Cheska), fills sections with the fewest records first to balance counts, and calibrates age, gender, Pre-Sim, Post-Sim, and Part IV Survey answers closely to existing data.
+                        </p>
+                        <p className="text-[11px] font-mono-tabular font-semibold text-[#6D28D9] dark:text-violet-300">
+                          {cohortProfile.ageSampleSize > 0
+                            ? `Age ${cohortProfile.meanAge.toFixed(1)} yrs (range ${cohortProfile.minAge}–${cohortProfile.maxAge}) · Pre Mean ${cohortProfile.meanPrePercent}% · Post Mean ${cohortProfile.meanPostPercent}% · Survey Mean ${cohortProfile.meanSurveyRating.toFixed(2)}/5`
+                            : `Default college profile (Age ${cohortProfile.minAge}–${cohortProfile.maxAge}, Pre ~${cohortProfile.meanPrePercent}%, Post ~${cohortProfile.meanPostPercent}%)`}
+                        </p>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <div className="inline-flex items-center rounded-xl border border-slate-300 dark:border-[#2A4078] bg-[#F8FAFC] dark:bg-[#162856] p-0.5">
+                          <button
+                            type="button"
+                            aria-label="Decrease participant count"
+                            disabled={creatingParticipants || createCount <= 1}
+                            onClick={() => {
+                              setCreatePlannedSections(null);
+                              setCreateCount((c) => Math.max(1, c - 1));
+                            }}
+                            className="h-7 w-7 flex items-center justify-center rounded-lg text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-[#223972] disabled:opacity-40"
+                          >
+                            <Minus className="w-3.5 h-3.5" />
+                          </button>
+                          <input
+                            type="number"
+                            aria-label="Number of participants to create (1 to 20)"
+                            min={1}
+                            max={20}
+                            disabled={creatingParticipants}
+                            value={createCount}
+                            onChange={(e) => {
+                              setCreatePlannedSections(null);
+                              const raw = Number(e.target.value);
+                              if (!Number.isFinite(raw)) return;
+                              setCreateCount(Math.min(20, Math.max(1, Math.round(raw))));
+                            }}
+                            className="w-11 bg-transparent text-center font-mono-tabular text-xs font-bold text-slate-900 dark:text-white focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            aria-label="Increase participant count"
+                            disabled={creatingParticipants || createCount >= 20}
+                            onClick={() => {
+                              setCreatePlannedSections(null);
+                              setCreateCount((c) => Math.min(20, c + 1));
+                            }}
+                            className="h-7 w-7 flex items-center justify-center rounded-lg text-slate-700 dark:text-slate-200 hover:bg-white dark:hover:bg-[#223972] disabled:opacity-40"
+                          >
+                            <Plus className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+
+                        {!createPlannedSections && (
+                          <button
+                            type="button"
+                            disabled={creatingParticipants}
+                            onClick={handleOpenCreateConfirm}
+                            className="inline-flex items-center gap-1.5 rounded-xl bg-[#6D28D9] hover:bg-[#5B21B6] disabled:opacity-60 px-3.5 py-2 text-xs font-semibold text-white transition-colors whitespace-nowrap"
+                          >
+                            {creatingParticipants ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <UserPlus className="w-3.5 h-3.5" />
+                            )}
+                            <span>
+                              {creatingParticipants && createProgress
+                                ? `Creating ${createProgress.done}/${createProgress.total}…`
+                                : `Create ${createCount} Participant${createCount === 1 ? '' : 's'}`}
+                            </span>
+                          </button>
+                        )}
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-3 pt-1">
+                      <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                        <span>Section Balance:</span>
+                        <select
+                          aria-label="Section balance scope"
+                          value={createSectionScope}
+                          disabled={creatingParticipants}
+                          onChange={(e) => {
+                            setCreatePlannedSections(null);
+                            setCreateSectionScope(e.target.value as 'all' | 'unlocked');
+                          }}
+                          className="rounded-lg border border-slate-300 dark:border-[#2A4078] bg-[#F8FAFC] dark:bg-[#162856] px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-white focus:border-[#6D28D9] focus:outline-none"
+                        >
+                          <option value="all">All {COURSE_SECTIONS.length} Sections (Equalize Cohort)</option>
+                          <option value="unlocked">Unlocked Sections Only</option>
+                        </select>
+                      </label>
+
+                      <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                        <span>Completion:</span>
+                        <select
+                          aria-label="Participant completion stage"
+                          value={createIncludePost ? 'completed' : 'pre_completed'}
+                          disabled={creatingParticipants}
+                          onChange={(e) => {
+                            setCreatePlannedSections(null);
+                            setCreateIncludePost(e.target.value === 'completed');
+                          }}
+                          className="rounded-lg border border-slate-300 dark:border-[#2A4078] bg-[#F8FAFC] dark:bg-[#162856] px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-white focus:border-[#6D28D9] focus:outline-none"
+                        >
+                          <option value="completed">Pre → Post + Part IV Survey</option>
+                          <option value="pre_completed">Pre-Simulation Only</option>
+                        </select>
+                      </label>
+
+                      {createIncludePost && (
+                        <label className="flex items-center gap-1.5 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
+                          <span>Survey:</span>
+                          <select
+                            aria-label="Survey distribution for created participants"
+                            value={createSurveyMode}
+                            disabled={creatingParticipants}
+                            onChange={(e) => setCreateSurveyMode(e.target.value as SurveyFillMode)}
+                            className="rounded-lg border border-slate-300 dark:border-[#2A4078] bg-[#F8FAFC] dark:bg-[#162856] px-2.5 py-1.5 text-xs font-semibold text-slate-800 dark:text-white focus:border-[#6D28D9] focus:outline-none"
+                          >
+                            <option value="aligned">Cohort-Aligned Bell Curve</option>
+                            <option value="3-5">3–5 (Neutral–Strongly Agree)</option>
+                            <option value="4-5">4–5 (Agree–Strongly Agree)</option>
+                            <option value="1-5">1–5 (Full Random)</option>
+                          </select>
+                        </label>
+                      )}
+                    </div>
+
+                    {createPlannedSections && !creatingParticipants && (
+                      <div className="rounded-xl border border-violet-300 dark:border-violet-500/50 bg-violet-50 dark:bg-violet-950/35 px-4 py-3 space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-3">
+                          <div className="space-y-1 min-w-0">
+                            <p className="text-xs font-semibold text-violet-950 dark:text-violet-100">
+                              Confirm: Create {createPlannedSections.length} new participant
+                              {createPlannedSections.length === 1 ? '' : 's'} with short Filipino names, age {cohortProfile.minAge}–{cohortProfile.maxAge}, and calibrated {createIncludePost ? 'Pre → Post + Survey (Post > Pre)' : 'Pre-Sim'}?
+                            </p>
+                            <p className="text-[11px] font-mono-tabular text-violet-800 dark:text-violet-200">
+                              Balanced section assignments:{' '}
+                              {Array.from(
+                                createPlannedSections.reduce((m, sec) => {
+                                  m.set(sec, (m.get(sec) ?? 0) + 1);
+                                  return m;
+                                }, new Map<string, number>())
+                              )
+                                .sort(([a], [b]) => a.localeCompare(b))
+                                .map(([sec, n]) => `${sec} (+${n})`)
+                                .join(' · ')}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setCreatePlannedSections(null)}
+                              className="rounded-lg border border-slate-300 dark:border-[#2A4078] bg-white dark:bg-[#162856] px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-50"
+                            >
+                              Cancel
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void handleCreateSyntheticParticipants()}
+                              className="rounded-lg bg-[#6D28D9] hover:bg-[#5B21B6] px-3.5 py-1.5 text-xs font-bold text-white transition-colors"
+                            >
+                              Confirm &amp; Create {createPlannedSections.length}
+                            </button>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {creatingParticipants && createProgress && (
+                      <div className="space-y-1.5">
+                        <div className="flex items-center justify-between text-[11px] font-semibold text-[#6D28D9] dark:text-violet-300">
+                          <span>Creating cohort-aligned participants in Firestore…</span>
+                          <span className="font-mono-tabular">
+                            {createProgress.done} / {createProgress.total}
+                          </span>
+                        </div>
+                        <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-[#162856] overflow-hidden">
+                          <div
+                            style={{
+                              transform: `scaleX(${
+                                createProgress.total > 0
+                                  ? createProgress.done / createProgress.total
+                                  : 0
+                              })`,
+                            }}
+                            className="h-full w-full origin-left rounded-full bg-[#6D28D9] transition-transform"
+                          />
+                        </div>
+                      </div>
+                    )}
+
+                    {createError && (
+                      <div className="rounded-xl border border-rose-200 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-950/50 px-3.5 py-2 text-xs font-semibold text-rose-700 dark:text-rose-200">
+                        {createError}
+                      </div>
+                    )}
+                  </div>
+                  )}
 
                   {/* Demographics Section Locks */}
                   <div className="rounded-2xl bg-white dark:bg-[#0D1B3E] border border-slate-200 dark:border-[#2A4078] p-5 space-y-3">
@@ -2048,6 +2716,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               <span className="text-[11px] font-semibold text-slate-600 dark:text-slate-300 mr-1">
                                 Score Preset:
                               </span>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setRestoreAnswers(
+                                    generateCohortAlignedPostAnswers(
+                                      selectedRecord.preAnswers,
+                                      cohortProfile
+                                    ).answers
+                                  )
+                                }
+                                className="rounded-lg border border-emerald-300 dark:border-emerald-500/50 bg-emerald-50 dark:bg-emerald-950/50 px-2.5 py-1 text-[11px] font-bold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
+                              >
+                                Cohort Bell (&gt; Pre {calculatePreScorePercent(selectedRecord.preAnswers)}%)
+                              </button>
                               {[100, 95, 90, 85, 80, 75].map((pct) => (
                                 <button
                                   key={pct}
@@ -2134,6 +2816,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   <span className="text-[10.5px] text-slate-500 dark:text-slate-400">
                                     Fill All:
                                   </span>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      setRestoreSurvey(
+                                        generateCohortAlignedSurveyResponses(
+                                          'aligned',
+                                          cohortProfile
+                                        )
+                                      )
+                                    }
+                                    className="rounded border border-emerald-300 dark:border-emerald-500/50 bg-emerald-50 dark:bg-emerald-950/50 px-2 py-0.5 text-[10.5px] font-bold text-emerald-800 dark:text-emerald-200 hover:bg-emerald-100"
+                                  >
+                                    Cohort Bell
+                                  </button>
                                   {([5, 4, 3, 2, 1] as LikertScore[]).map((scoreVal) => (
                                     <button
                                       key={scoreVal}

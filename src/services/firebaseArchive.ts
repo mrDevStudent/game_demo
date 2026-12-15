@@ -80,6 +80,12 @@ export async function wakeFirestoreNetwork(): Promise<void> {
   }
 }
 
+export type AdminRole = 'super_admin' | 'admin';
+
+export const SUPER_ADMIN_EMAILS: readonly string[] = [
+  'boringassworld@gmail.com',
+];
+
 export const ADMIN_EMAILS: readonly string[] = [
   'boringassworld@gmail.com',
   'emmanuelroberttenorio@gmail.com',
@@ -194,16 +200,27 @@ export async function signOutAdmin(): Promise<void> {
   await signOut(auth);
 }
 
-export async function checkIsAdminUser(user: User | null): Promise<boolean> {
-  if (!user || !user.emailVerified || !user.email) return false;
+export function isSuperAdminEmail(email?: string | null): boolean {
+  if (!email) return false;
+  return SUPER_ADMIN_EMAILS.includes(email.trim().toLowerCase());
+}
+
+export async function getAdminRole(user: User | null): Promise<AdminRole | null> {
+  if (!user || !user.emailVerified || !user.email) return null;
   const normalized = user.email.trim().toLowerCase();
-  if (ADMIN_EMAILS.includes(normalized)) return true;
+  if (SUPER_ADMIN_EMAILS.includes(normalized)) return 'super_admin';
+  if (ADMIN_EMAILS.includes(normalized)) return 'admin';
   try {
     const snap = await getDoc(doc(db, 'admins', user.uid));
-    return snap.exists();
+    if (!snap.exists()) return null;
+    return snap.data()?.role === 'super_admin' ? 'super_admin' : 'admin';
   } catch {
-    return false;
+    return null;
   }
+}
+
+export async function checkIsAdminUser(user: User | null): Promise<boolean> {
+  return (await getAdminRole(user)) !== null;
 }
 
 function normalizeLockedSections(raw: unknown): string[] {
@@ -1206,6 +1223,7 @@ export async function savePostSimulationForAccount(
 function buildAdminAccountRepairPayload(
   existingAcc: Record<string, unknown>,
   params: {
+    accountKey: string;
     subId: string;
     cleanParticipant: string;
     demographicsPayload: ReturnType<typeof buildDemographicsPayload>;
@@ -1228,6 +1246,12 @@ function buildAdminAccountRepairPayload(
     }
   }
 
+  if (
+    typeof existingAcc.accountKey !== 'string' ||
+    !/^acc_[a-f0-9]{32}$/.test(existingAcc.accountKey)
+  ) {
+    payload.accountKey = params.accountKey;
+  }
   if (
     typeof existingAcc.participant !== 'string' ||
     !/^[A-Z0-9]{6,12}$/.test(existingAcc.participant)
@@ -1417,10 +1441,11 @@ export async function adminRestorePostSimulationForRecord(
       const batch = writeBatch(db);
       batch.update(doc(db, COLLECTION_NAME, subId), subUpdatePayload);
       if (shouldUpdateAccount) {
-        activePath = `${ACCOUNTS_COLLECTION}/${resolvedSubAccKey}`;
+        activePath = `${COLLECTION_NAME}/${subId} + ${ACCOUNTS_COLLECTION}/${resolvedSubAccKey}`;
         batch.update(
           doc(db, ACCOUNTS_COLLECTION, resolvedSubAccKey),
           buildAdminAccountRepairPayload(targetAccSnap.data(), {
+            accountKey: resolvedSubAccKey,
             subId,
             cleanParticipant,
             demographicsPayload,
@@ -1438,6 +1463,7 @@ export async function adminRestorePostSimulationForRecord(
         batch.update(
           doc(db, ACCOUNTS_COLLECTION, resolvedSubAccKey),
           buildAdminAccountRepairPayload(targetAccSnap.data(), {
+            accountKey: resolvedSubAccKey,
             subId,
             cleanParticipant,
             demographicsPayload,
@@ -1510,6 +1536,180 @@ export async function adminRestorePostSimulationForRecord(
       name: demographicsPayload.name,
     };
   } catch (error) {
+    handleFirestoreError(error, OperationType.WRITE, activePath);
+  }
+}
+
+export async function adminCreateSyntheticParticipant(
+  params: {
+    demographics: {
+      name: string;
+      age: number;
+      gender: GenderOption;
+      genderOther?: string;
+      section: string;
+      consentTimestamp?: string;
+    };
+    character: AvatarGender;
+    preAnswers: PreSimulationAnswer[];
+    preDurationMs: number;
+    includePost: boolean;
+    answers?: QuestionnaireAnswer[];
+    surveyResponses?: Part4SurveyAnswer[];
+    roomOrder?: RoomId[];
+    durationMs?: number;
+    moveTimeMs?: number;
+    surveyDurationMs?: number;
+    adminNotes?: string;
+  },
+  adminEmail: string
+): Promise<{
+  accountKey: string;
+  submissionId: string;
+  participant: string;
+  name: string;
+  section: string;
+  age: number;
+  preScorePercent: number;
+  postScorePercent: number | null;
+}> {
+  const role = await getAdminRole(auth.currentUser);
+  if (role !== 'super_admin') {
+    throw new Error('Super Admin permission is required to create synthetic participants.');
+  }
+
+  const demographicsPayload = buildDemographicsPayload(params.demographics);
+  const accountKey = await computeParticipantAccountKey(demographicsPayload.name);
+  const codeChars = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+  const rawCode = Array.from(
+    { length: 6 },
+    () => codeChars[Math.floor(Math.random() * codeChars.length)]
+  ).join('');
+  const cleanParticipant = normalizeParticipantCodeForRule(rawCode);
+  const subId = `${cleanParticipant}_${Date.now()}_${Math.floor(Math.random() * 1000)}`;
+  const cleanEmail = (auth.currentUser?.email || adminEmail).trim().slice(0, 160);
+  const avatar: AvatarGender = params.character === 'male' ? 'male' : 'female';
+
+  const cleanPreAnswers = sanitizePreAnswers(params.preAnswers);
+  if (cleanPreAnswers.length !== 20) {
+    throw new Error(`Pre-Simulation requires 20 answers (got ${cleanPreAnswers.length}).`);
+  }
+  const safePreDuration = Math.min(7200000, Math.max(0, Math.round(params.preDurationMs || 0)));
+  const preScore = calculatePreScorePercent(cleanPreAnswers);
+
+  const cleanAnswers = params.includePost ? sanitizePostAnswers(params.answers ?? []) : [];
+  const cleanSurvey = params.includePost ? sanitizeSurveyResponses(params.surveyResponses) : [];
+  if (params.includePost) {
+    if (cleanAnswers.length !== 20) {
+      throw new Error(`Post-Simulation requires 20 answers (got ${cleanAnswers.length}).`);
+    }
+    if (cleanSurvey.length !== 20) {
+      throw new Error(`Part IV Survey requires 20 ratings (got ${cleanSurvey.length}).`);
+    }
+  }
+
+  const safeDuration = params.includePost
+    ? Math.min(7200000, Math.max(0, Math.round(params.durationMs || 320000)))
+    : 0;
+  const safeMoveTime = params.includePost
+    ? Math.min(7200000, Math.max(0, Math.round(params.moveTimeMs || 75000)))
+    : 0;
+  const cleanSurveyDuration = params.includePost
+    ? Math.min(7200000, Math.max(0, Math.round(params.surveyDurationMs || 70000)))
+    : 0;
+  const cleanRoomOrder = params.includePost
+    ? sanitizeRoomOrder(params.roomOrder, cleanAnswers)
+    : [];
+  const postScore = params.includePost ? calculatePostScorePercent(cleanAnswers) : null;
+  const surveyMean = params.includePost ? (calculatePart4Mean(cleanSurvey) ?? 3) : null;
+
+  const activePath = `${ACCOUNTS_COLLECTION}/${accountKey} + ${COLLECTION_NAME}/${subId}`;
+  try {
+    const existingAcc = await getDocFromServer(doc(db, ACCOUNTS_COLLECTION, accountKey));
+    if (existingAcc.exists()) {
+      throw new Error('ACCOUNT_ALREADY_EXISTS');
+    }
+
+    const defaultNote = params.includePost
+      ? `Created cohort-aligned participant by Admin (Pre ${preScore}% → Post ${postScore ?? 0}%).`
+      : `Created cohort-aligned Pre-Sim participant by Admin (Pre ${preScore}%).`;
+    const adminNotes = (params.adminNotes?.trim() || defaultNote).slice(0, 1000);
+
+    const batch = writeBatch(db);
+    batch.set(doc(db, ACCOUNTS_COLLECTION, accountKey), {
+      accountKey,
+      participant: cleanParticipant,
+      submissionId: subId,
+      demographics: demographicsPayload,
+      character: avatar,
+      preScorePercent: preScore,
+      preAnsweredCount: 20,
+      preDurationMs: safePreDuration,
+      postCompleted: params.includePost,
+      archiveStatus: 'active' as ArchiveStatus,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    const subPayload: Record<string, unknown> = {
+      accountKey,
+      stageStatus: (params.includePost ? 'completed' : 'pre_completed') as SubmissionStageStatus,
+      participant: cleanParticipant,
+      demographics: demographicsPayload,
+      character: avatar,
+      durationMs: safeDuration,
+      preDurationMs: safePreDuration,
+      totalAnswered: cleanAnswers.length,
+      roomOrder: cleanRoomOrder,
+      preAnswers: cleanPreAnswers,
+      answers: cleanAnswers,
+      moveTimeMs: safeMoveTime,
+      events: [],
+      samples: [],
+      archiveStatus: 'active' as ArchiveStatus,
+      adminNotes,
+      editedBy: cleanEmail,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    };
+    if (params.includePost) {
+      subPayload.surveyDurationMs = cleanSurveyDuration;
+      subPayload.surveyResponses = cleanSurvey;
+    }
+
+    batch.set(doc(db, COLLECTION_NAME, subId), subPayload);
+    await batch.commit();
+
+    void recordActivityLog({
+      eventType: params.includePost ? 'completed_post_survey' : 'completed_pre',
+      accountKey,
+      participant: cleanParticipant,
+      name: demographicsPayload.name,
+      section: demographicsPayload.section,
+      stage: params.includePost ? 'post' : 'pre',
+      answeredCount: 20,
+      scorePercent: params.includePost ? (postScore ?? preScore) : preScore,
+      surveyMean: surveyMean ?? -1,
+      submissionId: subId,
+      detail: params.includePost
+        ? `Admin created cohort-aligned participant (Pre ${preScore}% → Post ${postScore ?? 0}%, Survey ${(surveyMean ?? 3).toFixed(2)}/5)`
+        : `Admin created cohort-aligned Pre-Sim participant (Pre ${preScore}%)`,
+    });
+
+    return {
+      accountKey,
+      submissionId: subId,
+      participant: cleanParticipant,
+      name: demographicsPayload.name,
+      section: demographicsPayload.section,
+      age: demographicsPayload.age,
+      preScorePercent: preScore,
+      postScorePercent: postScore,
+    };
+  } catch (error) {
+    if (error instanceof Error && error.message === 'ACCOUNT_ALREADY_EXISTS') {
+      throw error;
+    }
     handleFirestoreError(error, OperationType.WRITE, activePath);
   }
 }
